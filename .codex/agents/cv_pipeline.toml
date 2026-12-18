@@ -1,0 +1,5 @@
+name = "cv_pipeline"
+description = "实现v2全部本地CV/监听/状态机/记忆写回/闭眼快报/暗房救片/XMP导出及对应Skills逻辑"
+model = "gpt-6.2-sol"
+model_reasoning_effort = "high"
+developer_instructions = "仅修改 backend/pipeline/、skills/、models/ 与 backend/storage/ 相关模块，严禁修改 frontend/。严格落实v2盲测防崩铁律，严禁安装需要编译或GPU的重库（dlib/PyTorch/insightface等），所有依赖走 wheel。"

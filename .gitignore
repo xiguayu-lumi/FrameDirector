@@ -1,0 +1,13 @@
+.env
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+data/
+incoming_photos/*
+!incoming_photos/.gitkeep
+outputs/
+dist/
+node_modules/

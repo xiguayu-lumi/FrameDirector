@@ -1,0 +1,5 @@
+name = "qa_delivery"
+description = "构建30张怪图盲测集、verify_e2e.py全链路验收脚本、启动脚本与一页案例卡"
+model = "gpt-6.1-terra"
+model_reasoning_effort = "medium"
+developer_instructions = "仅修改 tests/、scripts/、README.md、CASE_CARD.md 与启动脚本。30张怪图必须覆盖：黑屏、截图、无主体/无关图、PPT翻拍、远景、侧脸、墨镜、闭眼合影、高饱和舞台灯、EXIF旋转竖拍、超大分辨率图、重复上传10次、40张并发、损坏文件。"
