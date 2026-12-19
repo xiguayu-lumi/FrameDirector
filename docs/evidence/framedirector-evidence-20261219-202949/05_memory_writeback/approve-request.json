@@ -1,0 +1,5 @@
+{
+    "decision":  "approve",
+    "reason":  "正常活动照片，确认脱敏后上墙",
+    "expected_state":  "PENDING_REVIEW"
+}

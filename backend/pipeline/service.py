@@ -224,6 +224,7 @@ class PhotoPipeline:
             self.work_dir = PROJECT_ROOT / self.work_dir
         self.llm_client = llm_client
         self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
+        self._burst_lock = asyncio.Lock()
 
     async def process(
         self, source: str | Path, *, registered_photo_id: str | None = None
@@ -282,21 +283,36 @@ class PhotoPipeline:
                 capture_time=norm_meta["capture_time"],
                 metadata_json=norm_meta,
             )
-            fast = await asyncio.to_thread(fast_analyze, normalized, include_faces=False)
+            fast = await asyncio.to_thread(fast_analyze, normalized, include_faces=True)
+            fast["burst"] = await self._group_burst(photo_id, fast, norm_meta)
             _update_photo(photo_id, fast_result_json=fast)
             transition_photo(
                 photo_id,
                 PhotoState.FAST_SCORED,
                 expected_state=state,
-                payload={"classification": fast["classification"], "reasons": fast["reasons"], "metrics": fast["metrics"]},
+                payload={
+                    "classification": fast["classification"],
+                    "reasons": fast["reasons"],
+                    "metrics": fast["metrics"],
+                    "face_detection": fast["face_detection"],
+                    "burst": fast["burst"],
+                },
             )
             state = PhotoState.FAST_SCORED
             fast_event = _event(
                 "photo.fast_scored",
                 photo_id=photo_id,
-                payload={"classification": fast["classification"], "reasons": fast["reasons"], "metrics": fast["metrics"]},
+                payload={
+                    "classification": fast["classification"],
+                    "reasons": fast["reasons"],
+                    "metrics": fast["metrics"],
+                    "face_detection": fast["face_detection"],
+                    "burst": fast["burst"],
+                },
             )
-            blink_task = asyncio.create_task(self._blink_lane(photo_id, normalized, norm_meta))
+            blink_task = asyncio.create_task(
+                self._blink_lane(photo_id, normalized, norm_meta, fast["face_detection"])
+            )
             transition_photo(photo_id, PhotoState.GROUPED, expected_state=state)
             state = PhotoState.GROUPED
             snapshot = _load_session()
@@ -424,22 +440,118 @@ class PhotoPipeline:
                 )
             return {"photo_id": photo_id, "state": "FAILED", "error": str(exc)}
 
-    async def _blink_lane(
-        self, photo_id: str, image_path: Path, norm_meta: dict[str, Any]
-    ) -> tuple[dict[str, Any], int | None]:
+    async def _group_burst(
+        self, photo_id: str, fast: dict[str, Any], norm_meta: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Group visually similar captures taken within a short capture window."""
+        hint = fast.get("duplicate_hint")
+        current_time = norm_meta.get("capture_time")
         try:
-            face_detection = await asyncio.wait_for(
-                asyncio.to_thread(detect_blinks, image_path), timeout=10
-            )
-        except asyncio.TimeoutError:
-            face_detection = {"status": "timeout", "faces": [], "closed_eye_boxes": []}
-        except Exception as exc:
-            face_detection = {
-                "status": "inference_failed",
-                "reason": f"{type(exc).__name__}: {exc}",
-                "faces": [],
-                "closed_eye_boxes": [],
+            current_clock = datetime.fromisoformat(current_time).timestamp() if current_time else None
+        except (TypeError, ValueError, OSError):
+            current_clock = None
+        async with self._burst_lock:
+            with database() as connection:
+                current = connection.execute(
+                    "SELECT metadata_json,created_at FROM photos WHERE id=?",
+                    (photo_id,),
+                ).fetchone()
+                candidates = connection.execute(
+                    """
+                    SELECT id,metadata_json,fast_result_json,capture_time,created_at
+                    FROM photos
+                    WHERE id<>? AND fast_result_json IS NOT NULL
+                      AND state NOT IN ('FAILED','REJECT')
+                    ORDER BY created_at DESC LIMIT 200
+                    """,
+                    (photo_id,),
+                ).fetchall()
+            current_meta = json.loads(current["metadata_json"] or "{}") if current else {}
+            current_meta.update(norm_meta)
+            if current_clock is None and current:
+                try:
+                    current_clock = datetime.fromisoformat(current["created_at"]).timestamp()
+                except (TypeError, ValueError, OSError):
+                    current_clock = None
+            matches: list[tuple[Any, int, dict[str, Any], dict[str, Any]]] = []
+            if hint:
+                for row in candidates:
+                    try:
+                        prior_fast = json.loads(row["fast_result_json"] or "{}")
+                        prior_hint = prior_fast.get("duplicate_hint")
+                        if not prior_hint or len(prior_hint) != len(hint):
+                            continue
+                        distance = (int(hint, 16) ^ int(prior_hint, 16)).bit_count()
+                        prior_time = row["capture_time"]
+                        if not prior_time:
+                            prior_time = json.loads(row["metadata_json"] or "{}").get("capture_time")
+                        prior_clock = (
+                            datetime.fromisoformat(prior_time).timestamp()
+                            if prior_time else datetime.fromisoformat(row["created_at"]).timestamp()
+                        )
+                        if distance <= 8 and current_clock is not None and abs(current_clock - prior_clock) <= 5:
+                            prior_meta = json.loads(row["metadata_json"] or "{}")
+                            matches.append((row, distance, prior_fast, prior_meta))
+                    except (TypeError, ValueError, OSError, json.JSONDecodeError):
+                        continue
+            if matches:
+                group_id = next(
+                    (
+                        item[3].get("burst", {}).get("group_id")
+                        for item in matches
+                        if isinstance(item[3].get("burst"), dict)
+                        and item[3]["burst"].get("group_id")
+                    ),
+                    f"burst-{uuid.uuid4()}",
+                )
+                member_ids = sorted({photo_id, *(str(item[0]["id"]) for item in matches)})
+                burst = {
+                    "group_id": group_id,
+                    "member_ids": member_ids,
+                    "size": len(member_ids),
+                    "status": "grouped",
+                    "match_method": "dhash_and_capture_window",
+                    "max_hamming_distance": min(item[1] for item in matches),
+                    "capture_window_seconds": 5,
+                }
+                for row, _, prior_fast, prior_meta in matches:
+                    prior_meta["burst"] = burst
+                    prior_fast["burst"] = burst
+                    with database() as connection:
+                        connection.execute(
+                            "UPDATE photos SET metadata_json=?,fast_result_json=?,updated_at=? WHERE id=?",
+                            (_json(prior_meta), _json(prior_fast), _now(), row["id"]),
+                        )
+                current_meta["burst"] = burst
+                _update_photo(photo_id, metadata_json=current_meta)
+                event_id = _event(
+                    "photo.burst_grouped",
+                    photo_id=photo_id,
+                    payload={"group_id": group_id, "member_ids": member_ids, "burst": burst},
+                )
+                burst["event_id"] = event_id
+                return burst
+            group_id = f"burst-{uuid.uuid4()}"
+            burst = {
+                "group_id": group_id,
+                "member_ids": [photo_id],
+                "size": 1,
+                "status": "singleton",
+                "match_method": "dhash_and_capture_window",
+                "capture_window_seconds": 5,
             }
+            current_meta["burst"] = burst
+            _update_photo(photo_id, metadata_json=current_meta)
+            return burst
+
+    async def _blink_lane(
+        self,
+        photo_id: str,
+        image_path: Path,
+        norm_meta: dict[str, Any],
+        face_detection: dict[str, Any],
+    ) -> tuple[dict[str, Any], int | None]:
+        await asyncio.sleep(0)
         boxes = face_detection.get("closed_eye_boxes") or []
         if not boxes:
             return face_detection, None
@@ -505,14 +617,14 @@ class PhotoPipeline:
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}},
                 ]},
             ]
-            last_error = None
+            last_error: Exception | None = None
             for attempt in range(2):
-                result = await client.chat(
-                    messages,
-                    temperature=0.1,
-                    response_format={"type": "json_object"},
-                )
                 try:
+                    result = await client.chat(
+                        messages,
+                        temperature=0.1,
+                        response_format={"type": "json_object"},
+                    )
                     data = json.loads(result.content)
                     validated = VLMDecision.model_validate(data)
                     if validated.classification not in ALLOWED_CLASSIFICATIONS:
@@ -520,14 +632,18 @@ class PhotoPipeline:
                     if validated.stage_confidence < 0.55:
                         validated.classification = "AGENDA_OUT"
                     return validated.model_dump(), "complete"
-                except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+                except Exception as exc:
                     last_error = exc
                     if attempt == 0:
-                        messages = messages + [{
-                            "role": "user",
-                            "content": f"Previous output failed schema validation ({type(exc).__name__}). Return corrected JSON only.",
-                        }]
-            return None, f"invalid_response_after_retry:{type(last_error).__name__}"
+                        if isinstance(exc, (json.JSONDecodeError, ValidationError, ValueError)):
+                            messages = messages + [{
+                                "role": "user",
+                                "content": (
+                                    "Previous output failed schema validation "
+                                    f"({type(exc).__name__}). Return corrected JSON only."
+                                ),
+                            }]
+            return None, f"request_or_validation_failed_after_retry:{type(last_error).__name__}:{last_error}"
         except Exception as exc:
             return None, f"request_failed:{type(exc).__name__}:{exc}"
 
@@ -579,10 +695,10 @@ class PhotoPipeline:
 
     @staticmethod
     def _make_annotated_thumbnail(source: Path, destination: Path, boxes: list[dict[str, float]]) -> None:
-        from PIL import Image, ImageDraw
+        from PIL import Image, ImageDraw, ImageOps
 
         with Image.open(source) as opened:
-            image = opened.convert("RGB")
+            image = ImageOps.exif_transpose(opened).convert("RGB")
         draw = ImageDraw.Draw(image)
         for box in boxes:
             x, y = box["x"] * image.width, box["y"] * image.height
@@ -683,7 +799,7 @@ def patrol_stage(stage_id: str) -> dict[str, Any]:
         ).fetchone()
         rows = connection.execute(
             """
-            SELECT id,classification,preview_path,vlm_result_json
+            SELECT id,classification,preview_path,normalized_path,source_path,vlm_result_json
             FROM photos WHERE stage_id=? ORDER BY created_at,id
             """,
             (stage_id,),
@@ -705,17 +821,85 @@ def patrol_stage(stage_id: str) -> dict[str, Any]:
         must_haves = []
     observed: set[str] = set()
     qualified_count = 0
-    rescue_results = []
+    rescue_results: list[dict[str, Any]] = []
     for row in rows:
         classification = row["classification"]
         if classification in {"KEEP", "RESCUE"}:
             qualified_count += 1
         if classification == "RESCUE":
-            rescue_results.append({
-                "photo_id": row["id"],
-                "preview_path": row["preview_path"],
-                "preview_available": bool(row["preview_path"] and Path(row["preview_path"]).is_file()),
-            })
+            existing_preview = Path(row["preview_path"]) if row["preview_path"] else None
+            if existing_preview and existing_preview.is_file():
+                rescue_results.append({
+                    "photo_id": row["id"],
+                    "rescued": True,
+                    "preview_path": str(existing_preview),
+                    "critic": {"attempts": 1, "passed": True, "source": "existing_preview"},
+                })
+            else:
+                source = Path(row["normalized_path"] or row["source_path"])
+                preview = (
+                    Path(row["normalized_path"]).parent.parent / "previews"
+                    if row["normalized_path"]
+                    else PROJECT_ROOT / "data" / "photos" / "previews"
+                ) / f"{row['id']}.patrol-{uuid.uuid4().hex[:8]}.jpg"
+                source_hash_before = None
+                try:
+                    source_hash_before = sha1_file(Path(row["source_path"]))
+                    rescued = rescue_preview(source, preview)
+                    source_hash_after = sha1_file(Path(row["source_path"]))
+                    rescued["source_sha1_before"] = source_hash_before
+                    rescued["source_sha1_after"] = source_hash_after
+                    rescued["source_modified"] = source_hash_before != source_hash_after
+                except Exception as exc:
+                    rescued = {
+                        "rescued": False,
+                        "reason": f"{type(exc).__name__}: {exc}",
+                        "preview_path": None,
+                        "source_modified": False,
+                    }
+                    try:
+                        source_hash_after = sha1_file(Path(row["source_path"]))
+                        rescued["source_sha1_before"] = source_hash_before
+                        rescued["source_sha1_after"] = source_hash_after
+                        rescued["source_modified"] = source_hash_before != source_hash_after
+                    except OSError:
+                        rescued["source_sha1_after"] = None
+                if rescued.get("rescued") and preview.is_file():
+                    _update_photo(str(row["id"]), preview_path=str(preview))
+                    rescued["preview_path"] = str(preview)
+                    _event(
+                        "photo.rescue_preview_ready",
+                        photo_id=str(row["id"]),
+                        payload=rescued,
+                    )
+                else:
+                    preview.unlink(missing_ok=True)
+                    failure_reason = str(rescued.get("reason") or "critic_gate_failed")
+                    rescued["rescued"] = False
+                    rescued["preview_path"] = None
+                    _update_photo(
+                        str(row["id"]),
+                        classification="RESHOOT",
+                        preview_path=None,
+                    )
+                    _event(
+                        "photo.rescue_rejected",
+                        photo_id=str(row["id"]),
+                        reason=failure_reason,
+                        payload={**rescued, "original_preserved": True},
+                    )
+                    _event(
+                        "photo.reshoot_required",
+                        photo_id=str(row["id"]),
+                        reason=failure_reason,
+                        payload={
+                            "stage_id": stage_id,
+                            "source_path": row["source_path"],
+                            "preview_removed": not preview.exists(),
+                            "original_preserved": True,
+                        },
+                    )
+                rescue_results.append({"photo_id": row["id"], **rescued})
         try:
             result = json.loads(row["vlm_result_json"] or "{}")
         except (TypeError, json.JSONDecodeError):
@@ -798,7 +982,10 @@ def blink_report(photo_id: str) -> dict[str, Any]:
         detected_at = event["created_at"]
     if boxes and not (thumbnail and Path(thumbnail).is_file()):
         image_path = Path(photo["normalized_path"] or photo["source_path"])
-        thumbnail_path = PROJECT_ROOT / "data" / "photos" / "alerts" / f"{photo_id}.jpg"
+        work_dir = Path(os.getenv("FRAMEDIRECTOR_WORK_DIR", "data/photos")).expanduser()
+        if not work_dir.is_absolute():
+            work_dir = PROJECT_ROOT / work_dir
+        thumbnail_path = work_dir / "alerts" / f"{photo_id}.jpg"
         PhotoPipeline._make_annotated_thumbnail(image_path, thumbnail_path, boxes)
         thumbnail = str(thumbnail_path)
     next_reshoot_at = PhotoPipeline._next_reshoot_time(photo["capture_time"])

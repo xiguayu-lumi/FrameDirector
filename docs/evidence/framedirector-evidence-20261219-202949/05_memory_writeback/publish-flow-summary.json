@@ -1,0 +1,8 @@
+{
+    "photo_id":  "20aaaf2c-ace9-4809-8ecf-deb4d4fdc9fb",
+    "approve_state":  "APPROVED",
+    "published_state":  "PUBLISHED",
+    "on_wall":  true,
+    "live_items_count":  1,
+    "note":  "live gallery 仅返回 PUBLISHED 照片的公开字段，未暴露源图路径与私人记忆内容"
+}

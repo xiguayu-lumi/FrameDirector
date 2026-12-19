@@ -103,8 +103,11 @@ async def tokenpay_recovery_check() -> None:
         return httpx.Response(
             200,
             json={
+                "id": "tokenpay-retry-request",
                 "model": payload["model"],
                 "choices": [{"message": {"content": "recovered"}}],
+                "usage": {"prompt_tokens": 17, "completion_tokens": 6},
+                "billing": {"amount": "0.0042", "currency": "USD"},
             },
         )
 
@@ -112,7 +115,7 @@ async def tokenpay_recovery_check() -> None:
         LLMSettings(
             provider="tokendance",
             base_url="https://gateway.invalid/v1",
-            model="spark-x2.6",
+            model="tokenpay-channel-model",
             api_key="smoke-test-key",
             app_url=app_url,
             timeout_seconds=5,
@@ -130,11 +133,21 @@ async def tokenpay_recovery_check() -> None:
     original_from_env = LLMClient.__dict__["from_env"]
     previous_app_url = os.environ.get("TOKENDANCE_APP_URL")
     os.environ["TOKENDANCE_APP_URL"] = app_url
+    previous_model_config = {
+        key: os.environ.get(key)
+        for key in ("LLM_PROVIDER", "ASTUDIO_MODEL", "TOKENDANCE_MODEL")
+    }
+    os.environ["LLM_PROVIDER"] = "tokendance"
+    os.environ["ASTUDIO_MODEL"] = "spark-x2.6"
+    os.environ["TOKENDANCE_MODEL"] = "tokenpay-channel-model"
+    configured = LLMSettings.from_env(api_key_override="smoke-test-key")
+    assert configured.model == "tokenpay-channel-model"
     tokenpay_oauth.exchange_tokenpay_code = exchange_stub
     LLMClient.from_env = classmethod(lambda _cls, **_kwargs: client)
     try:
         request_body = {
             "messages": [{"role": "user", "content": "preserve this context"}],
+            "model": "spark-x2.6",
             "temperature": 0.2,
         }
         with TestClient(api.app) as web:
@@ -163,8 +176,54 @@ async def tokenpay_recovery_check() -> None:
 
         assert len(requests) == 2, requests
         assert requests[0][0] == requests[1][0], "retry payload changed"
+        assert requests[0][0]["model"] == "tokenpay-channel-model"
         assert all(request[1] == app_url for request in requests), requests
         assert all(request[2] == "Bearer smoke-test-key" for request in requests), requests
+        with database() as connection:
+            cost = connection.execute(
+                "SELECT request_id,model,input_tokens,output_tokens,amount,currency,pricing_source "
+                "FROM cost_records WHERE request_id='tokenpay-retry-request'"
+            ).fetchone()
+        assert cost is not None, "successful retry was not recorded"
+        assert tuple(cost) == (
+            "tokenpay-retry-request",
+            "tokenpay-channel-model",
+            17,
+            6,
+            "0.0042",
+            "USD",
+            "provider_receipt",
+        ), tuple(cost) if cost else None
+
+        async def reauthorize_gateway(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                402,
+                json={"error": {"message": "API key must be reauthorized"}},
+                headers={"TokenDance-Recovery-Action": "reauthorize_api_key"},
+            )
+
+        reauthorize_client = LLMClient(
+            LLMSettings(
+                provider="tokendance",
+                base_url="https://gateway.invalid/v1",
+                model="tokenpay-channel-model",
+                api_key="smoke-test-key",
+                app_url=app_url,
+                timeout_seconds=5,
+                dev_fallback=False,
+            ),
+            transport=httpx.MockTransport(reauthorize_gateway),
+        )
+        LLMClient.from_env = classmethod(
+            lambda _cls, **_kwargs: reauthorize_client
+        )
+        with TestClient(api.app) as web:
+            reauthorization = web.post("/api/llm/chat", json=request_body)
+        assert reauthorization.status_code == 401, reauthorization.text
+        assert (
+            reauthorization.json()["error"]["code"]
+            == "reauthorization_required"
+        ), reauthorization.text
     finally:
         tokenpay_oauth.exchange_tokenpay_code = original_exchange
         LLMClient.from_env = original_from_env
@@ -172,6 +231,11 @@ async def tokenpay_recovery_check() -> None:
             os.environ.pop("TOKENDANCE_APP_URL", None)
         else:
             os.environ["TOKENDANCE_APP_URL"] = previous_app_url
+        for key, value in previous_model_config.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def storage_state_machine_check() -> None:

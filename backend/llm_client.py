@@ -7,7 +7,9 @@ import copy
 import hashlib
 import os
 import secrets
+import uuid
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
@@ -81,7 +83,14 @@ class LLMSettings:
             if provider == "tokendance"
             else "",
         ).strip().rstrip("/")
-        model = os.getenv("LLM_MODEL", "spark-x2.6").strip()
+        astudio_model = os.getenv("ASTUDIO_MODEL", "spark-x2.6").strip()
+        tokendance_model = os.getenv("TOKENDANCE_MODEL", "").strip()
+        model = tokendance_model if provider == "tokendance" else astudio_model
+        if provider == "tokendance" and not model:
+            raise LLMConfigurationError(
+                "TOKENDANCE_MODEL must name a model supported by the TokenDance "
+                "gateway. ASTUDIO_MODEL is a separate direct-model setting."
+            )
         env_key = (
             os.getenv("TOKENDANCE_API_KEY", "").strip()
             if provider == "tokendance"
@@ -161,8 +170,13 @@ class LLMClient:
         response_format: dict[str, Any] | None = None,
         extra: dict[str, Any] | None = None,
     ) -> LLMResult:
+        selected_model = (
+            self.settings.model
+            if self.settings.provider == "tokendance"
+            else model or self.settings.model
+        )
         payload: dict[str, Any] = {
-            "model": model or self.settings.model,
+            "model": selected_model,
             "messages": copy.deepcopy(messages),
             "temperature": temperature,
         }
@@ -227,9 +241,13 @@ class LLMClient:
 
         body = _response_json(response)
         if not response.is_success:
-            recovery_action = response.headers.get(TOKEN_DANCE_RECOVERY_HEADER)
             message = _error_message(body, response.status_code)
-            if _is_balance_error(response.status_code, recovery_action, body):
+            recovery_action = _classify_recovery_action(
+                response.status_code,
+                response.headers.get(TOKEN_DANCE_RECOVERY_HEADER),
+                body,
+            )
+            if recovery_action == "top_up_balance":
                 raise InsufficientBalanceError(
                     message,
                     status_code=response.status_code,
@@ -237,8 +255,6 @@ class LLMClient:
                     request_payload=payload,
                     response_body=body,
                 )
-            if recovery_action is None and _is_api_key_quota_error(body):
-                recovery_action = "api_key_quota"
             raise LLMRequestError(
                 message,
                 status_code=response.status_code,
@@ -247,6 +263,39 @@ class LLMClient:
                 response_body=body,
             )
 
+        usage = body.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+        input_tokens = _token_count(
+            usage.get("prompt_tokens", usage.get("input_tokens"))
+        )
+        output_tokens = _token_count(
+            usage.get("completion_tokens", usage.get("output_tokens"))
+        )
+        amount, currency = _billing_receipt(body)
+        request_id = (
+            str(body.get("id") or response.headers.get("x-request-id") or "").strip()
+            or str(uuid.uuid4())
+        )
+        try:
+            from .storage.db import record_cost
+
+            record_cost(
+                request_id=request_id,
+                provider=settings.provider,
+                model=str(body.get("model") or payload["model"]),
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                amount=amount,
+                currency=currency,
+                pricing_source="provider_receipt" if amount is not None else "unpriced",
+            )
+        except Exception as exc:
+            raise LLMRequestError(
+                "The model request succeeded, but its cost record could not be saved.",
+                status_code=500,
+                request_payload=payload,
+                response_body={"request_id": request_id, "error": str(exc)},
+            ) from exc
         try:
             content = body["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
@@ -399,15 +448,35 @@ def _error_message(body: dict[str, Any], status_code: int) -> str:
     return str(message or f"Model gateway returned HTTP {status_code}.")
 
 
+def _classify_recovery_action(
+    status_code: int,
+    header_action: str | None,
+    body: dict[str, Any],
+) -> str | None:
+    """Strictly separate ``top_up_balance`` from ``reauthorize_api_key``.
+
+    An explicit recovery header always wins. Otherwise HTTP 402 or balance
+    markers mean a balance top-up, and API-key auth/quota markers mean the key
+    must be reauthorized (never routed into the balance flow).
+    """
+    if header_action in {"top_up_balance", "reauthorize_api_key"}:
+        return header_action
+    if _is_balance_error(status_code, header_action, body):
+        return "top_up_balance"
+    if _is_reauthorization_error(status_code, body):
+        return "reauthorize_api_key"
+    return None
+
+
 def _is_balance_error(
     status_code: int,
     recovery_action: str | None,
     body: dict[str, Any],
 ) -> bool:
-    if recovery_action == "top_up_balance" or status_code == 402:
-        return True
     if recovery_action is not None:
-        return False
+        return recovery_action == "top_up_balance"
+    if status_code == 402:
+        return True
     text = _error_message(body, status_code).lower()
     return status_code in {400, 403, 429} and any(
         marker in text
@@ -420,6 +489,89 @@ def _is_balance_error(
     )
 
 
-def _is_api_key_quota_error(body: dict[str, Any]) -> bool:
-    text = _error_message(body, 0).lower()
-    return any(marker in text for marker in ("quota exceeded", "api_key_quota"))
+def _is_reauthorization_error(status_code: int, body: dict[str, Any]) -> bool:
+    if status_code == 401:
+        return True
+    text = _error_message(body, status_code).lower()
+    return status_code == 403 and any(
+        marker in text
+        for marker in (
+            "reauthorize",
+            "api key",
+            "apikey",
+            "invalid key",
+            "key expired",
+            "expired",
+            "unauthorized",
+            "quota exceeded",
+            "api_key_quota",
+            "授权",
+            "密钥",
+        )
+    )
+
+
+def _token_count(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        count = value
+    elif isinstance(value, str) and value.isdecimal():
+        count = int(value)
+    else:
+        return None
+    return count if count >= 0 else None
+
+
+def _billing_receipt(body: dict[str, Any]) -> tuple[str | None, str | None]:
+    usage = body.get("usage")
+    usage = usage if isinstance(usage, dict) else {}
+    candidates = [
+        (
+            {"amount": body["cost_usd"], "currency": "USD"}
+            if body.get("cost_usd") is not None
+            else None
+        ),
+        body.get("billing"),
+        body.get("cost"),
+        body.get("charge"),
+        body.get("total_cost"),
+        body.get("pricing"),
+        usage.get("billing"),
+        usage.get("cost"),
+        usage.get("charge"),
+        (
+            {"amount": usage["cost_usd"], "currency": "USD"}
+            if usage.get("cost_usd") is not None
+            else None
+        ),
+        usage.get("total_cost"),
+    ]
+    for candidate in candidates:
+        if isinstance(candidate, dict):
+            amount_value = next(
+                (
+                    candidate[key]
+                    for key in ("amount", "total_amount", "total_cost", "total", "value")
+                    if candidate.get(key) is not None
+                ),
+                None,
+            )
+            currency_value = candidate.get("currency") or candidate.get("unit")
+        elif candidate is not None:
+            amount_value = candidate
+            currency_value = body.get("currency") or usage.get("currency")
+        else:
+            continue
+        if isinstance(candidate, str) and candidate.endswith("_usd"):
+            currency_value = currency_value or "USD"
+        if not isinstance(currency_value, str) or not currency_value.strip():
+            continue
+        try:
+            amount = Decimal(str(amount_value))
+        except (InvalidOperation, TypeError, ValueError):
+            continue
+        if not amount.is_finite() or amount < 0:
+            continue
+        return format(amount, "f"), currency_value.strip().upper()
+    return None, None

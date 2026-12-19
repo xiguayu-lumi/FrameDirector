@@ -1,0 +1,55 @@
+/* FrameDirector Design Tokens — 零构建，无外部字体请求，所有字体栈仅本地兜底 */
+:root {
+  /* 导播台暗色表面层级 */
+  --bg-canvas: #0B0B0D;
+  --bg-surface-1: #111114;
+  --bg-surface-2: #17171B;
+  --bg-hover: #1E1E23;
+  --bg-active: #26262C;
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text-primary: #F1F1EF;
+  --text-secondary: #9B9DA3;
+  --text-muted: #6C6E75;
+
+  /* 主强调色 */
+  --accent-amber: #E1B775;
+  --accent-amber-ink: #12110E;
+  --accent-amber-soft: rgba(225, 183, 117, 0.14);
+
+  /* 语义原因胶囊 */
+  --tag-blink-fg: #FF9B96;     --tag-blink-bg: #371F22;
+  --tag-blur-fg: #EBC080;      --tag-blur-bg: #33291C;
+  --tag-stage-fg: #C4AFE9;     --tag-stage-bg: #292336;
+  --tag-out-fg: #B4B6BC;       --tag-out-bg: #252629;
+  --tag-agent-fg: #94C9DA;     --tag-agent-bg: #192D33;
+  --tag-mem-fg: #91CDB0;       --tag-mem-bg: #192E27;
+  --danger-fg: #FF7B74;        --danger-bg: #3A1D1F;
+
+  /* 观众端 /live 暖白摄影刊 */
+  --paper-bg: #F6F3EB;
+  --paper-ink: #25231E;
+  --paper-muted: #6E695F;
+  --paper-rule: rgba(37, 35, 30, 0.14);
+  --lightbox-bg: #08080A;
+
+  /* 圆角与阴影 */
+  --radius-photo: 6px;
+  --radius-btn: 7px;
+  --radius-panel: 12px;
+  --radius-modal: 16px;
+  --shadow-float: 0 18px 48px rgba(0, 0, 0, 0.52);
+
+  /* 字体栈 */
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+  --font-serif: "Cormorant Garamond", "Songti SC", "Noto Serif SC", "Source Han Serif SC", "STSong", Georgia, "Times New Roman", serif;
+  --font-mono: "JetBrains Mono", "Geist Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+
+  /* 动效曲线 */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-hover: 120ms;
+  --dur-exit: 180ms;
+  --dur-ingest: 220ms;
+  --dur-drawer: 280ms;
+  --dur-gallery: 600ms;
+}

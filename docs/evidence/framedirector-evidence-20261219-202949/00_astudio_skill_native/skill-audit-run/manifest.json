@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "generator": "event-planner",
+  "generated_at": "2026-12-19T12:29:50.058132+00:00",
+  "source_sha256": "f111a982914415ea5683f3fb01e8be6e047da7e4109a51eb6cbe79881e727bae",
+  "files": [
+    "audit.json",
+    "source_agenda.md",
+    "manifest.json"
+  ]
+}

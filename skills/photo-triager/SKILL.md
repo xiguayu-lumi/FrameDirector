@@ -42,6 +42,8 @@ FaceLandmarker uses `models/face_landmarker.task` offline and reports an explici
   python skills/photo-triager/run.py --json-stdin
 ```
 
+Pass `--json-file <path>` to read a UTF-8 JSON object from a file (avoids PowerShell 5.1 pipe corruption of Chinese text).
+
 ## FastAPI
 
 Invoke with an argument array, `cwd=project_root`, and JSON on stdin:

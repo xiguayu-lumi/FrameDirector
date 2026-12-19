@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import tempfile
+import threading
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +20,12 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 MODEL_PATH = PROJECT_ROOT / "models" / "face_landmarker.task"
 MAX_SIDE = 1600
 BLINK_THRESHOLD = 0.55
+# Natural high-frequency texture (Laplacian variance) ceiling for a pure
+# digital screenshot. Real camera photos carry sensor noise and scene detail
+# that push this metric well above this bound even in dark scenes.
+SCREENSHOT_MAX_NATURAL_VARIANCE = 900.0
+_FACE_LANDMARKER: Any | None = None
+_FACE_LANDMARKER_LOCK = threading.Lock()
 
 
 def sha1_file(path: Path) -> str:
@@ -128,6 +137,43 @@ def image_metrics(path: Path) -> dict[str, Any]:
                 count += 1
     mean_lap = total / count if count else 0.0
     variance = max(0.0, total_sq / count - mean_lap * mean_lap) if count else 0.0
+    import numpy as np
+
+    screen_sample = image.copy()
+    screen_sample.thumbnail((128, 128), Image.Resampling.LANCZOS)
+    screen_gray = np.asarray(screen_sample.convert("L"), dtype=np.float32)
+    row_variance = screen_gray.std(axis=1)
+    top_end = max(1, int(len(row_variance) * 0.12))
+    bottom_start = min(len(row_variance) - 1, int(len(row_variance) * 0.90))
+    top_uniform = float(np.mean(row_variance[:top_end] <= 12))
+    bottom_uniform = float(np.mean(row_variance[bottom_start:] <= 18))
+    top_luminance = float(screen_gray[:top_end].mean())
+    bottom_luminance = float(screen_gray[bottom_start:].mean())
+    quantized = [
+        (red >> 5, green >> 5, blue >> 5)
+        for red, green, blue in screen_sample.resize((64, 64)).getdata()
+    ]
+    color_counts = Counter(quantized)
+    color_total = len(quantized)
+    dominant_color_fraction = color_counts.most_common(1)[0][1] / color_total
+    color_entropy = -sum(
+        (count / color_total) * math.log2(count / color_total)
+        for count in color_counts.values()
+    )
+    natural_texture_low = variance < SCREENSHOT_MAX_NATURAL_VARIANCE
+    screen_ui_bands = (
+        natural_texture_low
+        and top_uniform >= 0.55
+        and bottom_uniform >= 0.35
+        and top_luminance < 90
+        and bottom_luminance < 100
+        and abs(top_luminance - bottom_luminance) >= 5
+    )
+    solid_color_extreme = (
+        natural_texture_low
+        and dominant_color_fraction >= 0.65
+        and color_entropy <= 1.5
+    )
     return {
         "width": image.width,
         "height": image.height,
@@ -135,8 +181,174 @@ def image_metrics(path: Path) -> dict[str, Any]:
         "dark_fraction": round(sum(histogram[:12]) / (width * height), 5),
         "bright_fraction": round(sum(histogram[244:]) / (width * height), 5),
         "laplacian_variance": round(variance, 4),
+        "color_entropy_bits": round(color_entropy, 4),
+        "dominant_color_fraction": round(dominant_color_fraction, 5),
+        "top_edge_uniform_fraction": round(top_uniform, 5),
+        "bottom_edge_uniform_fraction": round(bottom_uniform, 5),
+        "screen_ui_bands": bool(screen_ui_bands),
+        "solid_color_extreme": bool(solid_color_extreme),
+        "screenshot_like": bool(screen_ui_bands or solid_color_extreme),
         "sample_size": [width, height],
     }
+
+
+def _get_face_landmarker() -> Any:
+    global _FACE_LANDMARKER
+    if _FACE_LANDMARKER is not None:
+        return _FACE_LANDMARKER
+    import mediapipe as mp
+    from mediapipe.tasks import python
+    from mediapipe.tasks.python import vision
+    with _FACE_LANDMARKER_LOCK:
+        if _FACE_LANDMARKER is None:
+            options = vision.FaceLandmarkerOptions(
+                base_options=python.BaseOptions(model_asset_path=str(MODEL_PATH)),
+                running_mode=vision.RunningMode.IMAGE,
+                num_faces=12,
+                output_face_blendshapes=True,
+                output_facial_transformation_matrixes=False,
+                min_face_detection_confidence=0.30,
+                min_face_presence_confidence=0.30,
+            )
+            _FACE_LANDMARKER = vision.FaceLandmarker.create_from_options(options)
+    return _FACE_LANDMARKER
+
+
+def _overlapping_tiles(
+    image: Image.Image,
+    columns: int,
+    rows: int,
+    overlap: float = 0.20,
+) -> list[tuple[Image.Image, int, int]]:
+    width, height = image.size
+    tile_width = min(width, math.ceil(width / (columns - (columns - 1) * overlap)))
+    tile_height = min(height, math.ceil(height / (rows - (rows - 1) * overlap)))
+    x_positions = [
+        round(index * (width - tile_width) / max(1, columns - 1))
+        for index in range(columns)
+    ]
+    y_positions = [
+        round(index * (height - tile_height) / max(1, rows - 1))
+        for index in range(rows)
+    ]
+    return [
+        (image.crop((x, y, x + tile_width, y + tile_height)), x, y)
+        for y in y_positions
+        for x in x_positions
+    ]
+
+
+def _box_iou(left: dict[str, float], right: dict[str, float]) -> float:
+    x1 = max(left["x"], right["x"])
+    y1 = max(left["y"], right["y"])
+    x2 = min(left["x"] + left["width"], right["x"] + right["width"])
+    y2 = min(left["y"] + left["height"], right["y"] + right["height"])
+    intersection = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    union = (
+        left["width"] * left["height"]
+        + right["width"] * right["height"]
+        - intersection
+    )
+    return intersection / union if union > 0 else 0.0
+
+
+def _looks_like_saturated_non_skin_object(
+    image: Image.Image,
+    box: dict[str, float],
+) -> bool:
+    import numpy as np
+
+    left = max(0, int(box["x"] * image.width))
+    top = max(0, int(box["y"] * image.height))
+    right = min(image.width, math.ceil((box["x"] + box["width"]) * image.width))
+    bottom = min(image.height, math.ceil((box["y"] + box["height"]) * image.height))
+    if (right - left) * (bottom - top) < 400:
+        return False
+
+    patch = np.asarray(image.crop((left, top, right, bottom)), dtype=np.uint8)
+    red = patch[:, :, 0].astype(np.int16)
+    green = patch[:, :, 1].astype(np.int16)
+    blue = patch[:, :, 2].astype(np.int16)
+    maximum = np.maximum(np.maximum(red, green), blue)
+    minimum = np.minimum(np.minimum(red, green), blue)
+    saturation = (maximum - minimum).astype(np.float32) / np.maximum(maximum, 1)
+    hue_yellow = (red >= green) & (green > blue) & ((red - blue) >= 25)
+    saturated_yellow = hue_yellow & (saturation >= 0.62) & (maximum >= 90)
+    yellow_material = (
+        (np.minimum(red, green) > blue * 1.22)
+        & (np.abs(red - green) < 65)
+        & (maximum > 95)
+        & (saturation >= 0.20)
+    )
+    skin_tone = (
+        (red >= 60)
+        & (green >= 35)
+        & (blue >= 20)
+        & (red > green)
+        & (green > blue)
+        & ((red - blue) >= 15)
+        & (saturation >= 0.08)
+        & (saturation <= 0.68)
+    )
+    yellow_fraction = float(yellow_material.mean())
+    return (
+        (
+            float(saturated_yellow.mean()) >= 0.45
+            and float(skin_tone.mean()) <= 0.015
+        )
+        or (
+            box["width"] >= 0.45
+            and box["height"] >= 0.65
+            and yellow_fraction >= 0.30
+        )
+    )
+
+
+def _merge_face_candidates(
+    candidates: list[dict[str, Any]],
+    image: Image.Image,
+    original_size: tuple[int, int],
+) -> list[dict[str, Any]]:
+    width, height = image.size
+    original_width, original_height = original_size
+    candidates.sort(
+        key=lambda face: face["box"]["width"] * face["box"]["height"],
+        reverse=True,
+    )
+    kept: list[dict[str, Any]] = []
+    for candidate in candidates:
+        box = candidate["box"]
+        if any(_box_iou(box, existing["box"]) > 0.35 for existing in kept):
+            continue
+        if _looks_like_saturated_non_skin_object(image, box):
+            continue
+        original_box = {
+            "x": round(box["x"] * width / original_width, 5),
+            "y": round(box["y"] * height / original_height, 5),
+            "width": round(box["width"] * width / original_width, 5),
+            "height": round(box["height"] * height / original_height, 5),
+        }
+        kept.append({**candidate, "original_box": original_box})
+    return kept
+
+
+def warm_face_landmarker() -> str:
+    if not MODEL_PATH.is_file():
+        return "model_missing"
+    try:
+        import mediapipe as mp
+        import numpy as np
+        landmarker = _get_face_landmarker()
+        with _FACE_LANDMARKER_LOCK:
+            landmarker.detect(
+                mp.Image(
+                    image_format=mp.ImageFormat.SRGB,
+                    data=np.zeros((8, 8, 3), dtype=np.uint8),
+                )
+            )
+        return "available"
+    except Exception as exc:
+        return f"failed:{type(exc).__name__}"
 
 
 def _face_result(path: Path) -> dict[str, Any]:
@@ -155,47 +367,152 @@ def _face_result(path: Path) -> dict[str, Any]:
         }
     try:
         with Image.open(path) as opened:
-            rgb = _rgb_copy(opened)
+            original = _rgb_copy(opened)
+        original_width, original_height = original.size
+        work = original.copy()
+        work.thumbnail((MAX_SIDE, MAX_SIDE), Image.Resampling.LANCZOS)
         import numpy as np
 
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.asarray(rgb))
-        options = vision.FaceLandmarkerOptions(
-            base_options=python.BaseOptions(model_asset_path=str(MODEL_PATH)),
-            running_mode=vision.RunningMode.IMAGE,
-            num_faces=100,
-            output_face_blendshapes=True,
-            output_facial_transformation_matrixes=False,
+        landmarker = _get_face_landmarker()
+        work_width, work_height = work.size
+        candidates: list[dict[str, Any]] = []
+
+        def detect_region(
+            region: Image.Image,
+            x_offset: int,
+            y_offset: int,
+            *,
+            target_side: int | None = None,
+            allow_upscale: bool = False,
+        ) -> int:
+            region_width, region_height = region.size
+            scale = (
+                target_side / max(region_width, region_height)
+                if target_side is not None
+                else 1.0
+            )
+            if scale < 1.0 or (allow_upscale and scale > 1.0):
+                detect_image = region.resize(
+                    (round(region_width * scale), round(region_height * scale)),
+                    Image.Resampling.LANCZOS,
+                )
+            else:
+                detect_image = region
+            mp_image = mp.Image(
+                image_format=mp.ImageFormat.SRGB,
+                data=np.asarray(detect_image),
+            )
+            with _FACE_LANDMARKER_LOCK:
+                result = landmarker.detect(mp_image)
+            found = 0
+            for index, landmarks in enumerate(result.face_landmarks or []):
+                points = [
+                    (
+                        x_offset + point.x * region_width,
+                        y_offset + point.y * region_height,
+                    )
+                    for point in landmarks
+                ]
+                xs, ys = [point[0] for point in points], [point[1] for point in points]
+                x1, y1 = min(xs), min(ys)
+                x2, y2 = max(xs), max(ys)
+                box = {
+                    "x": x1 / work_width,
+                    "y": y1 / work_height,
+                    "width": (x2 - x1) / work_width,
+                    "height": (y2 - y1) / work_height,
+                }
+                blend = {
+                    item.category_name: float(item.score)
+                    for item in (
+                        result.face_blendshapes[index]
+                        if result.face_blendshapes
+                        else []
+                    )
+                }
+                left, right = blend.get("eyeBlinkLeft"), blend.get("eyeBlinkRight")
+                candidates.append({
+                    "box": box,
+                    "eyeBlinkLeft": left,
+                    "eyeBlinkRight": right,
+                    "closed": left is not None
+                    and right is not None
+                    and max(left, right) >= BLINK_THRESHOLD,
+                })
+                found += 1
+            return found
+
+        initial_count = detect_region(work, 0, 0)
+        wide_frame = work_width / max(1, work_height) >= 1.25
+        if initial_count < 2 or wide_frame:
+            for columns, rows in ((2, 2), (3, 2)):
+                for tile, x_offset, y_offset in _overlapping_tiles(
+                    work, columns, rows
+                ):
+                    detect_region(
+                        tile,
+                        x_offset,
+                        y_offset,
+                        target_side=1600,
+                        allow_upscale=True,
+                    )
+
+        kept = _merge_face_candidates(
+            candidates, work, (original_width, original_height)
         )
-        with vision.FaceLandmarker.create_from_options(options) as landmarker:
-            result = landmarker.detect(mp_image)
+        if len(kept) < 2:
+            try:
+                import cv2
+
+                cascade = cv2.CascadeClassifier(
+                    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+                )
+                gray = np.asarray(work.convert("L"))
+                proposals = cascade.detectMultiScale(
+                    gray,
+                    scaleFactor=1.1,
+                    minNeighbors=4,
+                    minSize=(18, 18),
+                    maxSize=(max(18, work_width // 3), max(18, work_height // 2)),
+                )
+                proposals = sorted(proposals, key=lambda item: (item[1], item[0]))
+                for x, y, width, height in proposals[:12]:
+                    crop_width, crop_height = round(width * 1.8), round(height * 1.8)
+                    left = max(0, round(x + width / 2 - crop_width / 2))
+                    top = max(0, round(y + height / 2 - crop_height / 2))
+                    right = min(work_width, left + crop_width)
+                    bottom = min(work_height, top + crop_height)
+                    region = work.crop((left, top, right, bottom))
+                    target_side = min(
+                        1600,
+                        max(region.size) * 1.8,
+                    )
+                    detect_region(
+                        region,
+                        left,
+                        top,
+                        target_side=round(target_side),
+                        allow_upscale=True,
+                    )
+                kept = _merge_face_candidates(
+                    candidates, work, (original_width, original_height)
+                )
+            except Exception:
+                pass
+
         faces = []
         closed = []
-        for index, landmarks in enumerate(result.face_landmarks or []):
-            points = [(point.x, point.y) for point in landmarks]
-            xs, ys = [p[0] for p in points], [p[1] for p in points]
-            box = {
-                "x": round(min(xs), 5),
-                "y": round(min(ys), 5),
-                "width": round(max(xs) - min(xs), 5),
-                "height": round(max(ys) - min(ys), 5),
-            }
-            blend = {
-                item.category_name: float(item.score)
-                for item in (result.face_blendshapes[index] if result.face_blendshapes else [])
-            }
-            left = blend.get("eyeBlinkLeft")
-            right = blend.get("eyeBlinkRight")
+        for index, candidate in enumerate(kept):
             face = {
                 "index": index,
-                "box": box,
-                "eyeBlinkLeft": left,
-                "eyeBlinkRight": right,
-                "closed": left is not None and right is not None
-                and max(left, right) >= BLINK_THRESHOLD,
+                "box": candidate["original_box"],
+                "eyeBlinkLeft": candidate["eyeBlinkLeft"],
+                "eyeBlinkRight": candidate["eyeBlinkRight"],
+                "closed": candidate["closed"],
             }
             faces.append(face)
             if face["closed"]:
-                closed.append(box)
+                closed.append(face["box"])
         return {"status": "available", "faces": faces, "closed_eye_boxes": closed}
     except Exception as exc:
         return {
@@ -227,6 +544,13 @@ def fast_analyze(path: Path, *, include_faces: bool = True) -> dict[str, Any]:
     reasons: list[str] = []
     if metrics["mean_luminance"] <= 3 or metrics["dark_fraction"] >= 0.995:
         reasons.append("black_frame")
+        classification = "OFF_TOPIC"
+    elif metrics["screenshot_like"]:
+        reasons.append(
+            "mobile_screenshot_pattern"
+            if metrics["screen_ui_bands"]
+            else "extreme_color_histogram"
+        )
         classification = "OFF_TOPIC"
     elif metrics["laplacian_variance"] < 2:
         reasons.append("severe_blur")
@@ -292,6 +616,9 @@ def rescue_preview(source: Path, destination: Path) -> dict[str, Any]:
     lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
     l_channel, a_channel, b_channel = cv2.split(lab)
     before = cv2.Laplacian(l_channel, cv2.CV_64F).var()
+    before_luma = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    before_dark_fraction = float(np.mean(before_luma <= 12))
+    before_bright_fraction = float(np.mean(before_luma >= 244))
     clahe = cv2.createCLAHE(clipLimit=1.5, tileGridSize=(8, 8))
     l_after = clahe.apply(l_channel)
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
@@ -305,7 +632,15 @@ def rescue_preview(source: Path, destination: Path) -> dict[str, Any]:
     output_lab = cv2.merge((l_after, a_channel, b_channel))
     adjusted = cv2.cvtColor(output_lab, cv2.COLOR_LAB2RGB)
     after = cv2.Laplacian(l_after, cv2.CV_64F).var()
-    improved = bool(after >= float(before) * 1.05)
+    after_luma = cv2.cvtColor(adjusted, cv2.COLOR_RGB2GRAY)
+    after_dark_fraction = float(np.mean(after_luma <= 12))
+    after_bright_fraction = float(np.mean(after_luma >= 244))
+    sharpness_improved = after >= float(before) * 1.05
+    brightness_improved = (
+        after_dark_fraction < before_dark_fraction
+        and after_bright_fraction <= before_bright_fraction
+    )
+    improved = bool(sharpness_improved and brightness_improved)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if improved:
         fd, name = tempfile.mkstemp(prefix=".preview-", suffix=".jpg", dir=destination.parent)
@@ -335,6 +670,12 @@ def rescue_preview(source: Path, destination: Path) -> dict[str, Any]:
             "sharpness_before": round(float(before), 5),
             "sharpness_after": round(float(after), 5),
             "minimum_relative_gain": 0.05,
+            "dark_fraction_before": round(before_dark_fraction, 5),
+            "dark_fraction_after": round(after_dark_fraction, 5),
+            "bright_fraction_before": round(before_bright_fraction, 5),
+            "bright_fraction_after": round(after_bright_fraction, 5),
+            "sharpness_passed": bool(sharpness_improved),
+            "brightness_passed": bool(brightness_improved),
             "passed": improved,
             "rollback": not improved,
         },
@@ -353,7 +694,7 @@ def export_xmp(
         "KEEP": 5,
         "RESCUE": 3,
         "RESHOOT": 2,
-        "REJECT": 1,
+        "REJECT": 0,
         "AGENDA_OUT": 0,
         "OFF_TOPIC": 0,
         "UNKNOWN": 0,
@@ -366,7 +707,7 @@ def export_xmp(
     xmp = f"""<?xpacket begin="﻿" id="W5M0MpCehiHzreSzNTczkc9d"?>
 <x:xmpmeta xmlns:x="adobe:ns:meta/">
  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-  <rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmp:Rating="{stars}" photoshop:Label="{label}">
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmp:Rating="{stars}" xmp:Label="{label}">
    <dc:subject><rdf:Bag>{keywords}</rdf:Bag></dc:subject>
   </rdf:Description>
  </rdf:RDF>

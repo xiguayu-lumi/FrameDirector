@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>帧导 · FrameDirector 导播台</title>
+<link rel="stylesheet" href="/assets/tokens.css">
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">◈</span>
+    <span class="brand-name">FRAME·DIRECTOR</span>
+    <span class="brand-divider" aria-hidden="true"></span>
+    <span class="session-name" id="sessionName">未初始化活动</span>
+    <span class="live-state offline" id="liveState"><i></i><span id="liveStateText">离线</span></span>
+  </div>
+  <div class="topbar-center">
+    <button class="btn btn-patrol" id="patrolBtn" title="粘贴微信议程文本，提前排雷">
+      <span class="btn-dot" aria-hidden="true"></span>场前排雷
+    </button>
+    <form class="patch-form" id="patchForm" autocomplete="off">
+      <input id="patchInput" type="text" maxlength="120" placeholder="一句话突发重排，例如：开场拖堂 20 分钟" aria-label="一句话突发重排指令">
+      <button type="submit" class="btn btn-patch" id="patchBtn">重排</button>
+    </form>
+    <button class="cost-capsule" id="costCapsule" title="本场 TokenPay 实扣">
+      <span class="cost-label">成本</span>
+      <span class="cost-value mono" id="costValue">未定价</span>
+      <span class="cost-detail mono" id="costDetail">— 张</span>
+    </button>
+  </div>
+  <div class="topbar-actions">
+    <button class="btn btn-ghost" id="exportBtn" title="为当前选中照片导出 Lightroom XMP 边车">XMP 导出</button>
+    <button class="btn btn-ghost" id="wrapBtn" title="生成本场复盘并写回长期记忆">场后复盘</button>
+    <button class="btn btn-ghost" id="tokenBtn" title="TokenPay 连接状态">TokenPay</button>
+    <a class="btn btn-ghost" href="/live" target="_blank" rel="noopener">打开 /live ↗</a>
+  </div>
+</header>
+
+<div class="workspace">
+  <aside class="sidebar">
+    <div class="section-label">议程 / 必拍覆盖</div>
+    <div id="stageCorrection"></div>
+    <div id="stages" class="stages"><div class="muted small">尚无议程。先在「场前排雷」中粘贴议程并锁定。</div></div>
+    <div class="sidebar-footer">
+      <label class="dropzone" id="dropzone">
+        <input class="upload-input" id="fileInput" type="file" multiple accept=".jpg,.jpeg,.png,.webp,.heic,.heif,.tif,.tiff">
+        <span class="dropzone-title">拖入照片或点击上传</span>
+        <span class="dropzone-sub">本地分拣 · 自动进入审片队列</span>
+      </label>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div class="main-heading">
+      <h1>审片队列</h1>
+      <div class="filter-row" id="filterRow">
+        <button class="filter active" data-filter="PENDING_REVIEW">待审批</button>
+        <button class="filter" data-filter="RESCUE">待救片</button>
+        <button class="filter" data-filter="PUBLISHED">已发布</button>
+        <button class="filter" data-filter="">全部</button>
+      </div>
+      <span class="mono muted queue-meta" id="queueMeta">等待连接</span>
+    </div>
+    <div class="blink-layer" id="blinkLayer" aria-live="assertive"></div>
+    <div class="photo-grid" id="photoGrid"><div class="empty">正在连接本地导播服务…</div></div>
+  </main>
+
+  <aside class="inspector" id="inspector">
+    <div class="approval">
+      <button class="action-btn primary" id="approveBtn"><kbd>P</kbd>通过并发布</button>
+      <button class="action-btn danger" id="rejectBtn"><kbd>X</kbd>驳回</button>
+    </div>
+    <div id="selectedMeta" class="selected-photo">选择一张照片查看暗房检查与记忆轨迹。</div>
+    <div id="selectedMetaId" class="mono muted tiny" hidden></div>
+
+    <section class="panel" id="comparePanel" hidden>
+      <h2>暗房 Before / After</h2>
+      <div class="compare" id="compareBox">
+        <img class="compare-after" id="compareAfter" alt="救片后">
+        <div class="compare-before-wrap" id="compareBeforeWrap"><img class="compare-before" id="compareBefore" alt="救片前"></div>
+        <input type="range" class="compare-range" id="compareRange" min="0" max="100" value="35" aria-label="拖拽对比救片前后">
+        <div class="compare-handle" id="compareHandle" aria-hidden="true"></div>
+        <span class="compare-tag before">原片</span>
+        <span class="compare-tag after">救片</span>
+      </div>
+      <div class="prescription" id="prescription"></div>
+    </section>
+
+    <section class="panel" id="memoryPanel" hidden>
+      <h2>记忆闭环溯源</h2>
+      <div id="memoryList" class="memory-list"></div>
+    </section>
+
+    <section class="panel" id="rejectPanel" hidden>
+      <h2>驳回原因</h2>
+      <div class="reason-chips" id="reasonChips">
+        <button class="chip" data-reason="闭眼">闭眼</button>
+        <button class="chip" data-reason="主体虚焦">主体虚焦</button>
+        <button class="chip" data-reason="严重欠曝">严重欠曝</button>
+        <button class="chip" data-reason="过曝">过曝</button>
+        <button class="chip" data-reason="黑帧">黑帧</button>
+        <button class="chip" data-reason="重复连拍">重复连拍</button>
+        <button class="chip" data-reason="议程外">议程外</button>
+        <button class="chip" data-reason="构图不佳">构图不佳</button>
+      </div>
+      <div class="custom-reason">
+        <input id="customReason" type="text" maxlength="200" placeholder="自定义驳回原因（写入记忆）" aria-label="自定义驳回原因">
+        <button class="action-btn danger sm" id="rejectCustomBtn">驳回并记录</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>决策轨迹</h2>
+      <div class="trace" id="trace"><div class="muted small">暂无事件</div></div>
+    </section>
+  </aside>
+</div>
+
+<div class="toast-stack" id="toasts" aria-live="polite"></div>
+
+<dialog id="patrolDialog" class="drawer">
+  <form method="dialog" class="dialog-head"><h2>场前排雷 · 冲突自检</h2><button class="icon-btn" aria-label="关闭">×</button></form>
+  <div class="dialog-body">
+    <p class="muted small">直接粘贴微信里的纯文本议程，系统只抽取原文明确给出的事项与时间，不补写事实。</p>
+    <textarea id="agendaInput" rows="10" placeholder="例如：&#10;19:00 开场致辞（暗场，禁闪）&#10;19:30 大合影&#10;20:00 主舞台演讲（LED 大屏）"></textarea>
+    <div class="dialog-actions">
+      <button class="action-btn" id="patrolRunBtn">解析并自检</button>
+      <button class="action-btn primary" id="patrolLockBtn" disabled>锁定为当前活动</button>
+    </div>
+    <div id="patrolResult"></div>
+  </div>
+</dialog>
+
+<dialog id="patchDialog" class="drawer">
+  <form method="dialog" class="dialog-head"><h2>突发重排 · 实际变更</h2><button class="icon-btn" aria-label="关闭">×</button></form>
+  <div class="dialog-body" id="patchResult"></div>
+</dialog>
+
+<dialog id="costDialog" class="drawer">
+  <form method="dialog" class="dialog-head"><h2>费用、XMP 与复盘</h2><button class="icon-btn" aria-label="关闭">×</button></form>
+  <div class="dialog-body">
+    <div class="metric-grid" id="costMetrics"></div>
+    <div class="dialog-actions">
+      <button class="action-btn" id="costExportBtn">导出当前照片 XMP</button>
+    </div>
+    <h3>场后复盘</h3>
+    <textarea id="wrapInput" rows="4" placeholder="本场要写入长期记忆的经验，每行一条"></textarea>
+    <div class="dialog-actions"><button class="action-btn primary" id="wrapRunBtn">生成复盘并写回 /init</button></div>
+    <pre id="wrapResult" class="mono small" hidden></pre>
+  </div>
+</dialog>
+
+<dialog id="tokenDialog" class="drawer">
+  <form method="dialog" class="dialog-head"><h2>TokenPay 连接</h2><button class="icon-btn" aria-label="关闭">×</button></form>
+  <div class="dialog-body">
+    <div id="tokenStatus" class="selected-photo">正在读取连接状态…</div>
+    <div class="dialog-actions">
+      <button class="action-btn" id="balanceBtn">读取余额</button>
+      <button class="action-btn primary" id="oauthBtn">发起授权</button>
+    </div>
+    <pre id="balanceResult" class="mono small" hidden></pre>
+  </div>
+</dialog>
+
+<dialog id="topupDialog" class="modal">
+  <div class="modal-card">
+    <div class="modal-eyebrow">TokenPay · 余额不足</div>
+    <h2>需要充值后继续</h2>
+    <p class="muted">刚才的模型请求因余额不足未完成。请求已完整保存，充值完成后可直接无缝重试，无需重新提交。</p>
+    <div class="mono small topup-detail" id="topupDetail"></div>
+    <div class="dialog-actions">
+      <button class="action-btn" id="topupBalanceBtn">查看余额</button>
+      <button class="action-btn primary" id="topupRetryBtn">充值完成，无缝重试原请求</button>
+    </div>
+    <div class="muted small" id="topupHint"></div>
+  </div>
+</dialog>
+
+<dialog id="reauthDialog" class="modal">
+  <div class="modal-card">
+    <div class="modal-eyebrow">TokenPay · 需要重新授权</div>
+    <h2>API Key 授权已失效</h2>
+    <p class="muted">模型请求需要重新授权 TokenPay 后才能继续。授权完成后，可重试原请求。</p>
+    <div class="dialog-actions">
+      <button class="action-btn" id="reauthLaterBtn">稍后处理</button>
+      <button class="action-btn primary" id="reauthGoBtn">前往重新授权</button>
+    </div>
+  </div>
+</dialog>
+
+<script src="/assets/app.js"></script>
+</body>
+</html>

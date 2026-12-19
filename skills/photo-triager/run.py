@@ -28,18 +28,46 @@ class JsonArgumentParser(argparse.ArgumentParser):
 
 
 def emit(value: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(value, ensure_ascii=False, allow_nan=False) + "\n")
+    output = (json.dumps(value, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    stream = getattr(sys.stdout, "buffer", None)
+    if stream is None:
+        sys.stdout.write(output.decode("utf-8"))
+    else:
+        stream.write(output)
 
 
 def read_payload(enabled: bool) -> dict[str, Any]:
     if not enabled:
         return {}
     try:
-        value = json.loads(sys.stdin.read())
+        stream = getattr(sys.stdin, "buffer", None)
+        raw = stream.read().decode("utf-8-sig") if stream is not None else sys.stdin.read()
+    except UnicodeDecodeError as exc:
+        raise SkillError("INVALID_ENCODING", "stdin JSON must be encoded as UTF-8.") from exc
+    try:
+        value = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise SkillError("INVALID_JSON", f"stdin is not valid JSON: {exc.msg}") from exc
     if not isinstance(value, dict):
         raise SkillError("INVALID_INPUT", "JSON stdin must contain one object.")
+    return value
+
+
+def read_json_file(path_value: Any) -> dict[str, Any]:
+    """Read one JSON object from a UTF-8 file (survives PowerShell 5.1 pipe encoding)."""
+    if not isinstance(path_value, str) or not path_value.strip():
+        raise SkillError("INVALID_INPUT", "json_file must be a nonempty file path.")
+    path = Path(path_value).expanduser()
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as exc:
+        raise SkillError("JSON_FILE_READ_FAILED", f"Cannot read JSON file: {exc}") from exc
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise SkillError("INVALID_JSON", f"json_file is not valid JSON: {exc.msg}") from exc
+    if not isinstance(value, dict):
+        raise SkillError("INVALID_INPUT", "json_file must contain one JSON object.")
     return value
 
 
@@ -195,10 +223,15 @@ def run(image_value: Any) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = JsonArgumentParser(description=__doc__)
     parser.add_argument("--json-stdin", action="store_true", help="Read one JSON object from stdin.")
+    parser.add_argument("--json-file", dest="json_file", help="Read one UTF-8 JSON object from a file.")
     parser.add_argument("--image")
     try:
         args = parser.parse_args(argv)
-        payload = read_payload(args.json_stdin)
+        payload: dict[str, Any] = {}
+        if args.json_file:
+            payload.update(read_json_file(args.json_file))
+        if args.json_stdin:
+            payload.update(read_payload(args.json_stdin))
         image = args.image if args.image is not None else payload.get("image")
         result = run(image)
         emit({"ok": True, "skill": SKILL, "result": result})

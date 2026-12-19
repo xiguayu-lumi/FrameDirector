@@ -3,16 +3,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import httpx
+import numpy as np
 from PIL import Image, ImageEnhance
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -89,7 +95,7 @@ def main() -> int:
                "30 files cover all required labels; duplicate/40-ingest recipes present; no VLM claims")
         for label, count in sorted(coverage.items()):
             print(f"COVER {label}: {count}")
-        print("COVER heic_decode: 0 (not exercised: no real HEIC fixture/encoder)")
+        print("COVER heic_decode: runtime-generated HEIC decode check follows")
     except Exception as exc:
         record("fixture_manifest", "FAIL", str(exc))
         print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -97,11 +103,24 @@ def main() -> int:
 
     old_db = os.environ.get("FRAMEDIRECTOR_DB")
     old_work_dir = os.environ.get("FRAMEDIRECTOR_WORK_DIR")
+    old_incoming_dir = os.environ.get("FRAMEDIRECTOR_INCOMING_DIR")
+    llm_env_names = (
+        "LLM_PROVIDER",
+        "LLM_API_KEY",
+        "TOKENDANCE_API_KEY",
+        "TOKENDANCE_MODEL",
+        "TOKENDANCE_APP_URL",
+    )
+    old_llm_env = {name: os.environ.get(name) for name in llm_env_names}
     failures = 0
     with tempfile.TemporaryDirectory(prefix="framedirector-v2-e2e-") as temp_dir:
         temp = Path(temp_dir)
         os.environ["FRAMEDIRECTOR_DB"] = str(temp / "e2e.sqlite3")
         os.environ["FRAMEDIRECTOR_WORK_DIR"] = str(temp / "work")
+        os.environ["FRAMEDIRECTOR_INCOMING_DIR"] = str(temp / "incoming")
+        os.environ["LLM_PROVIDER"] = "tokendance"
+        for name in llm_env_names[1:]:
+            os.environ[name] = ""
 
         try:
             from backend.storage.db import database, initialize
@@ -118,6 +137,134 @@ def main() -> int:
             if mode != "wal":
                 raise AssertionError(f"journal_mode={mode}")
             record("sqlite_wal", "PASS", "storage initializes database in WAL mode")
+
+            planner_audit = _run_cli(
+                "event-planner",
+                {
+                    "action": "audit",
+                    "event_name": "red-team-audit",
+                    "agenda_text": (
+                        "09:00-10:00 开场 地点：宴会厅 摄影师：单人\n"
+                        "09:30-10:30 领导致辞 领导逆光，背景屏光明显"
+                    ),
+                    "output_dir": str(temp / "planner-audit"),
+                },
+            )["result"]
+            planner_codes = {
+                item["code"] for item in planner_audit["conflict_cards"]
+            }
+            assert "single_photographer_overlap" in planner_codes
+            assert "backlight" in planner_codes
+            record(
+                "event_planner_audit",
+                "PASS",
+                "Skill audit reports overlap without both venues and flags backlight",
+            )
+
+            from backend.pipeline.core import (
+                detect_blinks,
+                fast_analyze,
+                rescue_preview,
+                validate_image,
+            )
+            import pillow_heif
+
+            screenshot = fast_analyze(
+                fixture_dir / "case_03_screenshot.jpg",
+                include_faces=False,
+            )
+            ordinary = fast_analyze(
+                fixture_dir / "case_28_ordinary_event.jpg",
+                include_faces=False,
+            )
+            assert screenshot["classification"] == "OFF_TOPIC", screenshot
+            assert "mobile_screenshot_pattern" in screenshot["reasons"], screenshot
+            assert ordinary["classification"] != "OFF_TOPIC", ordinary
+            record(
+                "offline_screenshot_rule",
+                "PASS",
+                "pixel-only screenshot signature is OFF_TOPIC while the ordinary scene is retained",
+            )
+
+            led_dir = ROOT / "data" / "hackflows_live" / "raw"
+            led_targets = ("HF_052.jpg", "HF_058.jpg", "HF_020.jpg", "HF_053.jpg")
+            present_led = [name for name in led_targets if (led_dir / name).is_file()]
+            if present_led:
+                for name in present_led:
+                    led_result = fast_analyze(led_dir / name, include_faces=False)
+                    assert led_result["classification"] != "OFF_TOPIC", (name, led_result)
+                record(
+                    "led_stage_not_screenshot",
+                    "PASS",
+                    f"{len(present_led)} real LED/stage photos are not misclassified as mobile screenshots",
+                )
+            else:
+                record(
+                    "led_stage_not_screenshot",
+                    "SKIP",
+                    "no real LED/stage samples present in data/hackflows_live/raw",
+                )
+
+            noise = np.clip(
+                np.random.default_rng(19).normal(70, 12, (256, 256)),
+                0,
+                255,
+            ).astype(np.uint8)
+            noisy_source = temp / "critic-noise.jpg"
+            noisy_output = temp / "critic-noise-preview.jpg"
+            Image.fromarray(np.repeat(noise[:, :, None], 3, axis=2)).save(
+                noisy_source,
+                quality=95,
+            )
+            critic = rescue_preview(noisy_source, noisy_output)
+            assert not critic["rescued"] and not noisy_output.exists(), critic
+            assert critic["critic"]["sharpness_passed"], critic
+            assert not critic["critic"]["brightness_passed"], critic
+            record(
+                "critic_brightness_gate",
+                "PASS",
+                "high-noise image with increased Laplacian sharpness failed the brightness gate and produced no preview",
+            )
+
+            heic_path = temp / "runtime-sample.heic"
+            pillow_heif.from_pillow(Image.new("RGB", (64, 48), (90, 130, 170))).save(heic_path)
+            heic_result = validate_image(heic_path)
+            assert heic_result["format"] == "HEIF"
+            assert heic_result["heif_decoder"] == "available"
+            record("heic_decode", "PASS", "generated a real HEIC file and decoded it through pillow-heif")
+
+            real_face_dir = ROOT / "data" / "hackflows_live" / "raw"
+            real_face_targets = ("HF_059.jpg", "HF_061.jpg", "HF_024.jpg", "HF_015.jpg")
+            face_result = None
+            face_sample_name = None
+            for name in real_face_targets:
+                candidate = real_face_dir / name
+                if not candidate.is_file():
+                    continue
+                probe = detect_blinks(candidate)
+                if probe["status"] == "available" and probe["faces"]:
+                    face_result = probe
+                    face_sample_name = name
+                    break
+            if face_result is None:
+                record(
+                    "face_landmarker_runtime",
+                    "SKIP",
+                    "no real face sample present; non-zero face detection cannot be proven locally",
+                )
+            else:
+                assert len(face_result["faces"]) > 0, face_result
+                closed_boxes = face_result.get("closed_eye_boxes") or []
+                assert closed_boxes, (
+                    f"real face sample {face_sample_name} must surface closed-eye boxes; "
+                    f"got {len(face_result['faces'])} face(s) and 0 closed-eye box(es)"
+                )
+                record(
+                    "face_landmarker_runtime",
+                    "PASS",
+                    f"MediaPipe detected {len(face_result['faces'])} face(s) and "
+                    f"{len(closed_boxes)} closed-eye box(es) on {face_sample_name}",
+                )
 
             fixture_names = [row["filename"] for row in fixtures]
             valid_fixtures = [
@@ -248,6 +395,7 @@ def main() -> int:
                 record("fastapi_skill_dispatch", "PASS", "photo-triager dispatched through FastAPI")
 
                 upload_source = fixture_dir / "case_28_ordinary_event.jpg"
+                upload_started = datetime.now(timezone.utc)
                 with upload_source.open("rb") as image_file:
                     upload = client.post(
                         "/api/photos/upload",
@@ -256,6 +404,53 @@ def main() -> int:
                 assert upload.status_code == 202, upload.text
                 uploaded = upload.json()
                 assert uploaded.get("photo_id") and uploaded.get("duplicate") is False
+                upload_events = []
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    upload_events = [
+                        item for item in list_events()
+                        if item["photo_id"] == uploaded["photo_id"]
+                    ]
+                    if any(item["event_type"] == "photo.vlm_scored" for item in upload_events):
+                        break
+                    time.sleep(0.05)
+                fast_event = next((item for item in upload_events if item["event_type"] == "photo.fast_scored"), None)
+                vlm_event = next((item for item in upload_events if item["event_type"] == "photo.vlm_scored"), None)
+                assert fast_event is not None and vlm_event is not None, upload_events
+                assert int(fast_event["id"]) < int(vlm_event["id"]), upload_events
+                fast_elapsed = (
+                    datetime.fromisoformat(fast_event["created_at"])
+                    - upload_started
+                ).total_seconds()
+                assert fast_elapsed <= 2.0, f"FAST_SCORED took {fast_elapsed:.3f}s"
+                record("fast_vlm_lanes", "PASS",
+                       f"FAST_SCORED persisted and emitted before VLM_SCORED in {fast_elapsed:.3f}s")
+
+                uploaded_detail = client.get(f"/api/photos/{uploaded['photo_id']}")
+                assert uploaded_detail.status_code == 200, uploaded_detail.text
+                detail_image_url = uploaded_detail.json().get("image_url")
+                assert detail_image_url and detail_image_url.startswith("/media/"), (
+                    f"detail image_url is not a /media/* URL: {detail_image_url!r}"
+                )
+                assert "\\" not in detail_image_url, detail_image_url
+                image_response = client.get(detail_image_url)
+                assert image_response.status_code == 200, (detail_image_url, image_response.status_code)
+                listed = client.get("/api/photos")
+                assert listed.status_code == 200, listed.text
+                listed_item = next(
+                    (item for item in listed.json()["items"] if item["id"] == uploaded["photo_id"]),
+                    None,
+                )
+                assert listed_item is not None and listed_item.get("image_url", "").startswith("/media/"), (
+                    f"list item lacks a /media/* image_url: {listed_item}"
+                )
+                assert client.get(listed_item["image_url"]).status_code == 200
+                record(
+                    "media_url_projection",
+                    "PASS",
+                    f"photo list/detail expose a /media/* image_url serving HTTP 200 ({detail_image_url})",
+                )
+
                 with upload_source.open("rb") as image_file:
                     duplicate = client.post(
                         "/api/photos/upload",
@@ -276,12 +471,15 @@ def main() -> int:
                 paths = app.openapi().get("paths", {})
                 required_routes = (
                     "/api/session/initialize",
+                    "/api/session/stage/revert",
                     "/api/photos/upload", "/api/photos", "/api/photos/{photo_id}",
                     "/api/photos/{photo_id}/events",
                     "/api/photos/{photo_id}/decision", "/api/photos/{photo_id}/publish",
                     "/api/photos/{photo_id}/export-xmp", "/api/costs",
-                    "/api/session", "/api/events/stream", "/live",
+                    "/api/session", "/api/events/stream", "/api/live",
                     "/api/plan/audit", "/api/plan/patch", "/api/event/wrap-up",
+                    "/api/bursts", "/api/stages/{stage_id}/patrol",
+                    "/api/photos/{photo_id}/blink-report",
                 )
                 absent = [route for route in required_routes if route not in paths]
                 if absent:
@@ -290,6 +488,16 @@ def main() -> int:
                     failures += 1
                 else:
                     record("v2_api_routes", "PASS", "all v2 contract routes are registered")
+
+                for route in ("/", "/live", "/live/kiosk"):
+                    page = client.get(route)
+                    assert page.status_code == 200, (route, page.status_code)
+                    assert "text/html" in page.headers.get("content-type", "")
+                for asset in ("app.css", "app.js", "live.css", "live.js", "tokens.css"):
+                    for route in (f"/assets/{asset}", f"/{asset}"):
+                        response = client.get(route)
+                        assert response.status_code == 200, (route, response.status_code)
+                assert client.get("/assets/index.html").status_code == 200
 
                 agenda = {
                     "stages": [
@@ -316,30 +524,54 @@ def main() -> int:
                     json={"event_name": "E2E event", "agenda": agenda},
                 )
                 assert initialized.status_code == 200, initialized.text
+                with database() as connection:
+                    connection.execute(
+                        "UPDATE app_session SET current_stage_id='group-photo' WHERE id=1"
+                    )
+                restored = client.post(
+                    "/api/session/stage/revert",
+                    json={
+                        "restore_to_stage_id": "opening",
+                        "expected_current_stage_id": "group-photo",
+                    },
+                )
+                assert restored.status_code == 200, restored.text
+                assert restored.json()["current_stage_id"] == "opening"
+                stale_restore = client.post(
+                    "/api/session/stage/revert",
+                    json={
+                        "restore_to_stage_id": "opening",
+                        "expected_current_stage_id": "group-photo",
+                    },
+                )
+                assert stale_restore.status_code == 409
+                record(
+                    "stage_correction_restore",
+                    "PASS",
+                    "stage pointer restore is compare-and-set and emits an event",
+                )
 
+                conflict_agenda = {
+                    "stages": [
+                        {
+                            "id": "dark",
+                            "start": "11:00",
+                            "end": "11:30",
+                            "notes": "暗场，禁闪，领导逆光且背景屏光明显",
+                            "photographer_count": 1,
+                        },
+                        {
+                            "id": "other",
+                            "start": "11:00",
+                            "end": "11:30",
+                            "venue": "hall-b",
+                            "photographer_count": 1,
+                        },
+                    ]
+                }
                 conflict = client.post(
                     "/api/plan/audit",
-                    json={
-                        "agenda": {
-                            "stages": [
-                                {
-                                    "id": "dark",
-                                    "start": "11:00",
-                                    "end": "11:30",
-                                    "venue": "hall-a",
-                                    "notes": "暗场，禁闪",
-                                    "photographer_count": 1,
-                                },
-                                {
-                                    "id": "other",
-                                    "start": "11:00",
-                                    "end": "11:30",
-                                    "venue": "hall-b",
-                                    "photographer_count": 1,
-                                },
-                            ]
-                        }
-                    },
+                    json={"agenda": conflict_agenda},
                 )
                 assert conflict.status_code == 200, conflict.text
                 conflict_body = conflict.json()
@@ -347,10 +579,47 @@ def main() -> int:
                 conflict_codes = {item["code"] for item in conflict_body["conflicts"]}
                 assert "flash_low_light_conflict" in conflict_codes
                 assert "single_photographer_overlap" in conflict_codes
+                assert "backlight" in conflict_codes
+                blockers = [
+                    item for item in conflict_body["conflicts"]
+                    if item["severity"] == "blocker"
+                ]
+                resolved_agenda = {
+                    "stages": conflict_agenda["stages"],
+                    "operator_resolved_conflicts": [
+                        item["resolution_id"] for item in blockers
+                    ],
+                }
+                resolved_audit = client.post(
+                    "/api/plan/audit",
+                    json={"agenda": resolved_agenda},
+                )
+                assert resolved_audit.status_code == 200, resolved_audit.text
+                assert resolved_audit.json()["valid"] is True
+                assert all(
+                    item["resolved"]
+                    for item in resolved_audit.json()["conflicts"]
+                    if item["severity"] == "blocker"
+                )
+                blocked_lock = client.post(
+                    "/api/session/initialize",
+                    json={"event_name": "Unresolved", "agenda": {"stages": conflict_agenda["stages"]}},
+                )
+                assert blocked_lock.status_code == 409
+                accepted_lock = client.post(
+                    "/api/session/initialize",
+                    json={"event_name": "Reviewed", "agenda": resolved_agenda},
+                )
+                assert accepted_lock.status_code == 200, accepted_lock.text
                 record(
                     "plan_conflict_intercept",
                     "PASS",
-                    "audit blocks incompatible lighting and single-photographer overlaps",
+                    "audit detects lighting, backlight, and overlaps when venue data is missing",
+                )
+                record(
+                    "plan_conflict_review",
+                    "PASS",
+                    "per-card operator resolutions are explicit and unresolved blockers still prevent locking",
                 )
 
                 patched = client.post(
@@ -369,10 +638,19 @@ def main() -> int:
                 assert after["stages"][0]["start"] == "09:20"
                 assert after["stages"][0]["end"] == "10:20"
                 assert patch_body["event_id"]
+                invalid_patch = client.post(
+                    "/api/plan/patch",
+                    json={"change": "把摄影师调去拍晚宴", "base_agenda": agenda},
+                )
+                assert invalid_patch.status_code == 422
+                assert (
+                    invalid_patch.json()["detail"]["code"]
+                    == "change_not_understood"
+                )
                 record(
                     "plan_patch_preserves_shot_data",
                     "PASS",
-                    "patch shifted timing while retaining stage, venue, and must-have data",
+                    "patch retained agenda fields and returned a structured prompt for unsupported instructions",
                 )
 
                 memory_path = temp / "wrap-up-memory.md"
@@ -397,6 +675,287 @@ def main() -> int:
                     "wrap_up_memory_write",
                     "PASS",
                     "wrap-up returned event summary and wrote the remembered rule to the mirror",
+                )
+
+                # Re-seed the canonical event name/agenda before the public
+                # gallery projection so /api/live reflects the expected event.
+                reseeded = client.post(
+                    "/api/session/initialize",
+                    json={"event_name": "E2E event", "agenda": agenda},
+                )
+                assert reseeded.status_code == 200, reseeded.text
+
+                media_path = temp / "work" / "normalized" / "api-live.jpg"
+                media_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(
+                    fixture_dir / "case_28_ordinary_event.jpg",
+                    media_path,
+                )
+                route_photo_id, _ = record_received(
+                    hashlib.sha1(b"api-route-photo").hexdigest(),
+                    str(fixture_dir / "case_28_ordinary_event.jpg"),
+                )
+                route_state = PhotoState.RECEIVED
+                for route_target in (
+                    PhotoState.STABLE, PhotoState.NORMALIZED, PhotoState.FAST_SCORED,
+                    PhotoState.GROUPED, PhotoState.VLM_SCORED, PhotoState.KEEP,
+                    PhotoState.PENDING_REVIEW,
+                ):
+                    transition_photo(
+                        route_photo_id, route_target, expected_state=route_state,
+                        payload={"e2e": True},
+                    )
+                    route_state = route_target
+                with database() as connection:
+                    connection.execute(
+                        """UPDATE photos SET normalized_path=?,stage_id='opening',
+                        metadata_json=?,fast_result_json=?,vlm_result_json=? WHERE id=?""",
+                        (
+                            str(media_path),
+                            json.dumps({"normalized_dimensions": [800, 600]}),
+                            json.dumps({"duplicate_hint": "same-burst"}),
+                            json.dumps({
+                                "caption": "E2E public caption",
+                                "reasons": ["e2e"],
+                                "memory_trace": [],
+                                "private_fixture": "must-not-appear",
+                            }),
+                            route_photo_id,
+                        ),
+                    )
+                assert client.get("/api/photos?stage_id=opening").status_code == 200
+                detail = client.get(f"/api/photos/{route_photo_id}")
+                assert detail.status_code == 200 and "memory_rules" in detail.json()
+                assert client.get(f"/api/photos/{route_photo_id}/events").status_code == 200
+                decision = client.post(
+                    f"/api/photos/{route_photo_id}/decision",
+                    json={"decision": "approve", "reason": "E2E approval"},
+                )
+                assert decision.status_code == 200 and decision.json()["memory_updates"], decision.text
+                published = client.post(
+                    f"/api/photos/{route_photo_id}/publish",
+                    json={"expected_state": "APPROVED"},
+                )
+                assert published.status_code == 200 and published.json()["state"] == "PUBLISHED", published.text
+                public_gallery = client.get("/api/live")
+                assert public_gallery.status_code == 200, public_gallery.text
+                gallery_data = public_gallery.json()
+                assert gallery_data["event_name"] == "E2E event"
+                assert isinstance(gallery_data["event_date"], (str, type(None)))
+                assert gallery_data["stages"] and gallery_data["by_stage"]
+                public_fields = {
+                    "photo_id", "stage_id", "stage_name", "image_url", "width",
+                    "height", "captured_at", "published_at", "caption",
+                }
+                photo_item = next(
+                    item for item in gallery_data["items"]
+                    if item["photo_id"] == route_photo_id
+                )
+                assert set(photo_item) == public_fields, photo_item
+                assert photo_item["caption"] == "E2E public caption"
+                public_json = json.dumps(gallery_data, ensure_ascii=False)
+                for private_field in (
+                    "source_path", "normalized_path", "vlm_result_json",
+                    "memory_rule_ids_json", "private_fixture",
+                ):
+                    assert private_field not in public_json
+                assert client.get(photo_item["image_url"]).status_code == 200
+                assert any(
+                    item == photo_item
+                    for group in gallery_data["by_stage"]
+                    for item in group["items"]
+                )
+                record(
+                    "public_live_projection",
+                    "PASS",
+                    "HTML routes/assets and /api/live return grouped published data with only allowlisted photo fields and working media URLs",
+                )
+
+                for classification in ("OFF_TOPIC", "REJECT"):
+                    gate_photo_id, _ = record_received(
+                        hashlib.sha1(f"publish-gate-{classification}".encode()).hexdigest(),
+                        str(fixture_dir / "case_28_ordinary_event.jpg"),
+                    )
+                    gate_state = PhotoState.RECEIVED
+                    for gate_target in (
+                        PhotoState.STABLE, PhotoState.NORMALIZED,
+                        PhotoState.FAST_SCORED, PhotoState.GROUPED,
+                        PhotoState.VLM_SCORED, PhotoState.UNKNOWN,
+                        PhotoState.PENDING_REVIEW, PhotoState.APPROVED,
+                    ):
+                        transition_photo(
+                            gate_photo_id,
+                            gate_target,
+                            expected_state=gate_state,
+                            payload={"e2e": True},
+                        )
+                        gate_state = gate_target
+                    with database() as connection:
+                        connection.execute(
+                            "UPDATE photos SET classification=? WHERE id=?",
+                            (classification, gate_photo_id),
+                        )
+                    if classification == "REJECT":
+                        reject_media = temp / "work" / "normalized" / "reject-xmp.jpg"
+                        shutil.copyfile(
+                            fixture_dir / "case_28_ordinary_event.jpg",
+                            reject_media,
+                        )
+                        with database() as connection:
+                            connection.execute(
+                                "UPDATE photos SET normalized_path=? WHERE id=?",
+                                (str(reject_media), gate_photo_id),
+                            )
+                    denied = client.post(
+                        f"/api/photos/{gate_photo_id}/publish",
+                        json={"expected_state": "APPROVED"},
+                    )
+                    assert denied.status_code == 409, denied.text
+                    assert denied.json()["detail"]["code"] == "classification_not_publishable"
+                    if classification == "REJECT":
+                        rejected_xmp = client.post(
+                            f"/api/photos/{gate_photo_id}/export-xmp"
+                        )
+                        assert rejected_xmp.status_code == 200, rejected_xmp.text
+                        assert rejected_xmp.json()["stars"] == 0
+                        reject_sidecar = Path(rejected_xmp.json()["xmp_path"])
+                        assert 'xmp:Rating="0"' in reject_sidecar.read_text(encoding="utf-8")
+                        reject_sidecar.unlink()
+
+                xmp = client.post(f"/api/photos/{route_photo_id}/export-xmp")
+                assert xmp.status_code == 200 and Path(xmp.json()["xmp_path"]).is_file(), xmp.text
+                xmp_content = Path(xmp.json()["xmp_path"]).read_text(encoding="utf-8")
+                assert 'rdf:about=""' in xmp_content and "xmp:Label=" in xmp_content
+                assert 'xmp:Rating="5"' in xmp_content
+                assert client.get("/api/costs").json()["pricing_status"] == "unpriced"
+
+                from backend.llm_client import (
+                    InsufficientBalanceError,
+                    LLMClient,
+                    LLMSettings,
+                )
+
+                settings = LLMSettings(
+                    provider="tokendance",
+                    base_url="https://gateway.invalid/v1",
+                    model="tokenpay-channel-model",
+                    api_key="e2e-test-key",
+                    app_url="https://framedirector.example/e2e",
+                    timeout_seconds=5,
+                    dev_fallback=False,
+                )
+                sent_payloads = []
+
+                async def priced_gateway(request):
+                    payload = json.loads(request.content)
+                    sent_payloads.append(payload)
+                    return httpx.Response(200, json={
+                        "id": "e2e-priced-request",
+                        "model": "tokenpay-channel-model",
+                        "choices": [{"message": {"content": "priced"}}],
+                        "usage": {"prompt_tokens": 11, "completion_tokens": 7},
+                        "billing": {"amount": "0.0007", "currency": "USD"},
+                    })
+
+                priced_client = LLMClient(
+                    settings,
+                    transport=httpx.MockTransport(priced_gateway),
+                )
+                asyncio.run(priced_client.chat(
+                    [{"role": "user", "content": "priced receipt"}],
+                    model="spark-x2.6",
+                ))
+
+                async def unpriced_gateway(_request):
+                    return httpx.Response(200, json={
+                        "id": "e2e-unpriced-request",
+                        "model": "tokenpay-channel-model",
+                        "choices": [{"message": {"content": "unpriced"}}],
+                        "usage": {"input_tokens": 5, "output_tokens": 2},
+                    })
+
+                unpriced_client = LLMClient(
+                    settings,
+                    transport=httpx.MockTransport(unpriced_gateway),
+                )
+                asyncio.run(unpriced_client.chat(
+                    [{"role": "user", "content": "no receipt"}],
+                    model="spark-x2.6",
+                ))
+
+                retry_responses = [
+                    httpx.Response(
+                        402,
+                        json={"error": {"message": "insufficient balance"}},
+                        headers={"TokenDance-Recovery-Action": "top_up_balance"},
+                    ),
+                    httpx.Response(200, json={
+                        "id": "e2e-retry-request",
+                        "model": "tokenpay-channel-model",
+                        "choices": [{"message": {"content": "retried"}}],
+                        "usage": {"prompt_tokens": 13, "completion_tokens": 3},
+                        "billing": {"amount": "0.0003", "currency": "USD"},
+                    }),
+                ]
+
+                async def retry_gateway(_request):
+                    return retry_responses.pop(0)
+
+                retry_client = LLMClient(
+                    settings,
+                    transport=httpx.MockTransport(retry_gateway),
+                )
+
+                async def run_retry():
+                    try:
+                        await retry_client.chat([
+                            {"role": "user", "content": "retry accounting"}
+                        ])
+                    except InsufficientBalanceError as exc:
+                        await retry_client.retry(exc)
+                    else:
+                        raise AssertionError("expected an explicit balance recovery")
+
+                asyncio.run(run_retry())
+                assert all(
+                    payload["model"] == "tokenpay-channel-model"
+                    for payload in sent_payloads
+                )
+                with database() as connection:
+                    costs = {
+                        row["request_id"]: dict(row)
+                        for row in connection.execute(
+                            "SELECT * FROM cost_records WHERE request_id LIKE 'e2e-%'"
+                        ).fetchall()
+                    }
+                assert set(costs) == {
+                    "e2e-priced-request", "e2e-unpriced-request", "e2e-retry-request"
+                }, costs
+                assert (
+                    costs["e2e-priced-request"]["input_tokens"],
+                    costs["e2e-priced-request"]["output_tokens"],
+                    costs["e2e-priced-request"]["amount"],
+                    costs["e2e-priced-request"]["currency"],
+                    costs["e2e-priced-request"]["pricing_source"],
+                ) == (11, 7, "0.0007", "USD", "provider_receipt")
+                assert (
+                    costs["e2e-unpriced-request"]["input_tokens"],
+                    costs["e2e-unpriced-request"]["output_tokens"],
+                    costs["e2e-unpriced-request"]["amount"],
+                    costs["e2e-unpriced-request"]["currency"],
+                    costs["e2e-unpriced-request"]["pricing_source"],
+                ) == (5, 2, None, None, "unpriced")
+                assert costs["e2e-retry-request"]["amount"] == "0.0003"
+                cost_summary = client.get("/api/costs").json()
+                assert cost_summary["calls"] == 3
+                assert cost_summary["priced_calls"] == 2
+                assert cost_summary["total_cost"] == "0.0010"
+                burst = client.get("/api/bursts?stage_id=opening")
+                assert burst.status_code == 200
+                record(
+                    "publication_xmp_cost_accounting",
+                    "PASS",
+                    "publish guard rejects OFF_TOPIC/REJECT; XMP exports Lightroom label; priced, unpriced, and retry usage persisted to cost_records",
                 )
                 if "/api/events/stream" in paths:
                     with client.stream("GET", "/api/events/stream?after_id=0") as response:
@@ -429,6 +988,15 @@ def main() -> int:
                 os.environ.pop("FRAMEDIRECTOR_WORK_DIR", None)
             else:
                 os.environ["FRAMEDIRECTOR_WORK_DIR"] = old_work_dir
+            if old_incoming_dir is None:
+                os.environ.pop("FRAMEDIRECTOR_INCOMING_DIR", None)
+            else:
+                os.environ["FRAMEDIRECTOR_INCOMING_DIR"] = old_incoming_dir
+            for name, value in old_llm_env.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
 
     output = {"summary": {"checks": len(report), "failures": failures,
                           "skips": sum(row["status"] == "SKIP" for row in report)},

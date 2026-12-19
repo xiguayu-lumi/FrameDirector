@@ -1,0 +1,5 @@
+{
+    "decision":  "reject",
+    "reason":  "逆光剪影，需按同类偏好处理",
+    "expected_state":  "PENDING_REVIEW"
+}

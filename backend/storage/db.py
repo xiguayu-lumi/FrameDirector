@@ -32,14 +32,14 @@ def connect(path: str | Path | None = None) -> sqlite3.Connection:
     target.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(
         target,
-        timeout=5.0,
+        timeout=30.0,
         isolation_level=None,
         check_same_thread=False,
     )
     connection.row_factory = sqlite3.Row
     try:
         connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA busy_timeout = 5000")
+        connection.execute("PRAGMA busy_timeout = 30000")
         journal_mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
         if str(journal_mode).lower() != "wal":
             connection.execute("PRAGMA journal_mode = WAL")
@@ -86,6 +86,48 @@ def initialize(path: str | Path | None = None) -> Path:
     if os.name != "nt":
         target.chmod(0o600)
     return target
+
+
+def record_cost(
+    *,
+    request_id: str,
+    provider: str,
+    model: str,
+    input_tokens: int | None,
+    output_tokens: int | None,
+    amount: str | None,
+    currency: str | None,
+    pricing_source: str,
+) -> bool:
+    if pricing_source not in {"provider_receipt", "balance_delta", "unpriced"}:
+        raise ValueError("Unsupported pricing source.")
+    if pricing_source != "provider_receipt":
+        amount = None
+        currency = None
+    elif amount is None or not currency:
+        raise ValueError("A priced record requires a provider amount and currency.")
+    now = datetime.now(timezone.utc).isoformat()
+    with database() as connection:
+        cursor = connection.execute(
+            """
+            INSERT OR IGNORE INTO cost_records(
+                request_id,provider,model,input_tokens,output_tokens,
+                amount,currency,pricing_source,created_at
+            ) VALUES(?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                request_id,
+                provider,
+                model,
+                input_tokens,
+                output_tokens,
+                amount,
+                currency,
+                pricing_source,
+                now,
+            ),
+        )
+    return cursor.rowcount == 1
 
 
 def save_tokenpay_credentials(api_key: str, app_url: str) -> None:

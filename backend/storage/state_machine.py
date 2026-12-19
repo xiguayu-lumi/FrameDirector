@@ -247,7 +247,7 @@ def transition_photo(
                 return dict(row)
 
         row = connection.execute(
-            "SELECT state, version FROM photos WHERE id = ?",
+            "SELECT state, version, classification FROM photos WHERE id = ?",
             (photo_id,),
         ).fetchone()
         if row is None:
@@ -259,6 +259,16 @@ def transition_photo(
             )
         if target_state != PhotoState.FAILED and target_state not in TRANSITIONS[current]:
             raise InvalidTransition(f"{current.value} cannot transition to {target_state.value}.")
+        if (
+            target_state == PhotoState.PUBLISHED
+            and row["classification"] in {
+                Classification.OFF_TOPIC.value,
+                Classification.REJECT.value,
+            }
+        ):
+            raise InvalidTransition(
+                f"Classification {row['classification']} is not publishable."
+            )
 
         classification_value = selected_classification or CLASSIFICATION_FOR_STATE.get(target_state)
         now = utc_now()

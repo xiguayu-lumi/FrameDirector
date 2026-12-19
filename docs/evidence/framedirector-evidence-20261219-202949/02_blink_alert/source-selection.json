@@ -1,0 +1,11 @@
+{
+    "source_path":  "E:\\for hacksflow\\data\\hackflows_live\\raw\\HF_059.jpg",
+    "source_kind":  "public_archive_hf059",
+    "public_archive_path":  "E:\\for hacksflow\\data\\hackflows_live\\raw\\HF_059.jpg",
+    "public_archive_exists":  true,
+    "real_blink_path":  "E:\\for hacksflow\\data\\hackflows_live\\real_blink.jpg",
+    "real_blink_glasses_path":  "E:\\for hacksflow\\data\\hackflows_live\\real_blink_glasses.jpg",
+    "real_blink_exists":  false,
+    "real_blink_glasses_exists":  false,
+    "real_dir_exists":  true
+}

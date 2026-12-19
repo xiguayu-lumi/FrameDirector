@@ -1,0 +1,108 @@
+{
+  "warm_status": "available",
+  "targets": 10,
+  "after_max_seconds": 1.241,
+  "after_all_under_2s": true,
+  "rows": [
+    {
+      "image": "HF_015.jpg",
+      "before_faces": 0,
+      "before_closed_eye_boxes": 0,
+      "before_seconds": 0.109,
+      "after_faces": 5,
+      "after_closed_eye_boxes": 0,
+      "after_seconds": 0.878,
+      "after_status": "available"
+    },
+    {
+      "image": "HF_024.jpg",
+      "before_faces": 0,
+      "before_closed_eye_boxes": 0,
+      "before_seconds": 0.095,
+      "after_faces": 6,
+      "after_closed_eye_boxes": 2,
+      "after_seconds": 0.834,
+      "after_status": "available"
+    },
+    {
+      "image": "HF_028.jpg",
+      "before_faces": 0,
+      "before_closed_eye_boxes": 0,
+      "before_seconds": 0.105,
+      "after_faces": 2,
+      "after_closed_eye_boxes": 0,
+      "after_seconds": 0.753,
+      "after_status": "available"
+    },
+    {
+      "image": "HF_034.jpg",
+      "before_faces": 1,
+      "before_closed_eye_boxes": 0,
+      "before_seconds": 0.083,
+      "after_faces": 1,
+      "after_closed_eye_boxes": 0,
+      "after_seconds": 1.191,
+      "after_status": "available"
+    },
+    {
+      "image": "HF_038.jpg",
+      "before_faces": 0,
+      "before_closed_eye_boxes": 0,
+      "before_seconds": 0.104,
+      "after_faces": 2,
+      "after_closed_eye_boxes": 0,
+      "after_seconds": 0.769,
+      "after_status": "available"
+    },
+    {
+      "image": "HF_041.jpg",
+      "before_faces": 0,
+      "before_closed_eye_boxes": 0,
+      "before_seconds": 0.073,
+      "after_faces": 1,
+      "after_closed_eye_boxes": 0,
+      "after_seconds": 0.94,
+      "after_status": "available"
+    },
+    {
+      "image": "HF_054.jpg",
+      "before_faces": 1,
+      "before_closed_eye_boxes": 0,
+      "before_seconds": 0.107,
+      "after_faces": 6,
+      "after_closed_eye_boxes": 0,
+      "after_seconds": 0.805,
+      "after_status": "available"
+    },
+    {
+      "image": "HF_059.jpg",
+      "before_faces": 0,
+      "before_closed_eye_boxes": 0,
+      "before_seconds": 0.055,
+      "after_faces": 14,
+      "after_closed_eye_boxes": 5,
+      "after_seconds": 1.241,
+      "after_status": "available"
+    },
+    {
+      "image": "HF_061.jpg",
+      "before_faces": 0,
+      "before_closed_eye_boxes": 0,
+      "before_seconds": 0.093,
+      "after_faces": 10,
+      "after_closed_eye_boxes": 7,
+      "after_seconds": 1.102,
+      "after_status": "available"
+    },
+    {
+      "image": "HF_065.jpg",
+      "before_faces": 1,
+      "before_closed_eye_boxes": 0,
+      "before_seconds": 0.081,
+      "after_faces": 0,
+      "after_closed_eye_boxes": 0,
+      "after_seconds": 0.899,
+      "after_status": "available"
+    }
+  ]
+}

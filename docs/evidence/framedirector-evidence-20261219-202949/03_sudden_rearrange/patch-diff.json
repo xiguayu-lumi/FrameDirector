@@ -1,0 +1,1 @@
+{"detail":{"code":"schedule_missing","message":"议程中没有可顺延的有效开始和结束时间。","prompt":"请先补全活动阶段时间，再提交顺延指令。"}}

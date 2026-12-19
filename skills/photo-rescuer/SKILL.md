@@ -25,7 +25,7 @@ It refuses extreme exposure and severe blur, skips white balance in saturated st
 
 ## Output
 
-Success JSON returns the source and output paths and SHA-256 hashes, associated activity stage, selected processing mode and strength, operations performed, pixel count changed by processing, and measured before/after luminance and Laplacian variance. A `.rescue.json` sidecar records the same provenance and confirms `source_modified: false`.
+Success JSON returns the source and output paths and SHA-1 hashes, associated activity stage, selected processing mode and strength, operations performed, pixel count changed by processing, and measured before/after luminance and Laplacian variance. A `.rescue.json` sidecar records the same provenance and confirms `source_modified: false`.
 
 ## CLI
 
@@ -38,7 +38,7 @@ python skills/photo-rescuer/run.py --image samples/photo.jpg --stage ceremony --
   python skills/photo-rescuer/run.py --json-stdin
 ```
 
-Use `--output-path` for an exact destination. Existing outputs fail by default; `--overwrite` explicitly permits replacement of the output image and its sidecar.
+Use `--output-path` for an exact destination. Explicit outputs fail by default; `--overwrite` explicitly permits replacement of the output image and its sidecar. The default preview path (`data/photos/previews/<stem>.rescued.jpg`) is deterministic and can be reused safely without `--overwrite`. Pass `--json-file <path>` to read a UTF-8 JSON object from a file (avoids PowerShell 5.1 pipe corruption of Chinese text).
 
 ## FastAPI
 

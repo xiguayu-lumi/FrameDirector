@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "carl-3d-ppt": {
+      "commit": "003db6ca739a26ae7ee8a801108101d93516c90f",
+      "computedHash": "a660a6048d601337834e80c597740f1d906a6f38b88b111b7b69c37287be9a8a",
+      "skillPath": "SKILL.md",
+      "source": "LearnPrompt/carl-3d-ppt",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

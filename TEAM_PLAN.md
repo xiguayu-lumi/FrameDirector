@@ -3,13 +3,13 @@
 项目：帧导 · FrameDirector
 目标：30 小时内交付可运行的活动照片直播 AI 导播 Agent，参加 HackFlows × 讯飞 AStudio Agent 开放赛题，并完成 TokenPay 专项接入。当前产品规范为 v2，以本计划的“v2 定稿”章节替代早期描述。
 当前日期：2026-12-18
-本轮执行：Step 1 已完成；Step 2 子任务已收尾并集成上传入口，Milestone 2 仍未完成；UI Director 等待 `UI_DESIGN_SPEC.md`。
+本轮执行：Milestone 2 与 v2.1 已通过全量 E2E；Milestone 3 零构建导播台与 `/live` 已接入 FastAPI 单端口并完成浏览器验收。
 
 | Step 2 子任务 | 状态 | 备注 |
 | --- | --- | --- |
-| `cv_pipeline` | 已收尾（部分完成） | 本地管线实现已落盘；快慢车道仍串行，MediaPipe/HEIC 未验证；主线程补了 upload API 接线 |
-| `qa_delivery` | 已完成 | 30 张合成怪图、E2E 脚本与交付文档已落盘；主线程集成上传测试后 E2E 14 项中 11 PASS、3 SKIP、0 FAIL |
-| `ui_director` | 暂缓 | 等待用户提供 `UI_DESIGN_SPEC.md` |
+| `cv_pipeline` | 已完成 | 快车道含规范化、SHA-1、主体锐度、MediaPipe 闭眼与连拍分组；VLM 独立异步补全；巡检救片、XMP、HEIC 已实测 |
+| `qa_delivery` | 已完成 | 30 张怪图、40 并发、重复上传、冲突拦截、局部重排、复盘写回和路由闭环均纳入 E2E；19 PASS、0 FAIL、0 SKIP |
+| `ui_director` | 已完成 | 仅交付 `frontend/`；依据根目录 `framedirectorUI.md` 定稿规范实现，FastAPI `/` 与 `/live` 页面及 `/assets`、`/media` 已验收 |
 | Agent 模型路由 | 已调整 | 仓库配置保留指定模型 ID；本执行环境仅提供 `gpt-6.2-astra`，两个已启动 Agent 使用该模型，分别采用 high/medium reasoning |
 
 ## 四人分工
@@ -37,23 +37,30 @@
 
 ### Milestone 2 - v2 本地管线与闭环
 
-- [ ] Watchfiles 监听、1 秒文件稳定检测、SHA-1 去重、HEIC 支持、EXIF 方向纠正和 1600px 工作副本
-- [ ] FAST_SCORED 本地快车道：画质、闭眼、重复连拍分组，目标 2 秒内推送；VLM 慢车道异步补全并做 Pydantic 校验、一次重试、本地降级
-- [ ] 明确档位与原因标签；阶段/议程外判定、缺口巡检、OFF_TOPIC 拦截，不使用 0–100 总分
-- [ ] 反馈写入 SQLite 与 `/init` 结构化记忆，后续评分读取并展示记忆读写轨迹；议程时间冲突可修正阶段指针并记事件
-- [ ] 合影闭眼 10 秒本地快报、议程计算的补拍时间；FaceLandmarker 模型离线存放并支持显式降级
-- [ ] 非破坏性预览救片：限幅 L 通道 CLAHE 与条件白平衡；高饱和舞台灯跳过白平衡；Critic 一次复评与数值回滚闸门
-- [ ] XMP sidecar 导出；真实调用、用量、成本和单张成本接口，不对未知费用造数
+- [x] Watchfiles 监听、1 秒文件稳定检测、SHA-1 去重、HEIC 支持、EXIF 方向纠正和 1600px 工作副本
+- [x] FAST_SCORED 本地快车道：画质、闭眼、重复连拍分组，目标 2 秒内推送；VLM 慢车道异步补全并做 Pydantic 校验、一次重试、本地降级
+- [x] 明确档位与原因标签；阶段/议程外判定、缺口巡检、OFF_TOPIC 拦截，不使用 0–100 总分
+- [x] 反馈写入 SQLite 与 `/init` 结构化记忆，后续评分读取并展示记忆读写轨迹；议程时间冲突可修正阶段指针并记事件
+- [x] 合影闭眼 10 秒本地快报、议程计算的补拍时间；FaceLandmarker 模型离线存放并支持显式降级
+- [x] 非破坏性预览救片：限幅 L 通道 CLAHE 与条件白平衡；高饱和舞台灯跳过白平衡；Critic 一次复评与数值回滚闸门
+- [x] XMP sidecar 导出；真实调用、用量、成本和单张成本接口，不对未知费用造数
 - [x] 提供 FastAPI 上传入口：格式校验、SHA-1 入库/去重、`photo_id` 返回，后台触发本地管线；加入 `watchfiles` 运行依赖
-- [ ] 快速评分尚未与闭眼检测/VLM 完全解耦为两条并行车道；当前管线请求仍等待慢车道结束
+- [x] 上传与热文件夹共用后台异步调度；快车道事件先于 VLM 事件，服务启动时预热 FaceLandmarker 以满足 2 秒目标
+
+### v2.1 导播三件套
+
+- [x] 补丁 A：脏输入抽取、来源行保留、Agent/人执行边界、确定性冲突卡与模型交叉审计状态
+- [x] 补丁 B：`POST /api/plan/patch` 局部 Diff、事件轨迹和 SSE 回放；不清空照片与已完成配额
+- [x] 补丁 C：`POST /api/event/wrap-up` 读取事件、冲突、突发变更、闭眼预警、救片结果和审批偏好，并支持写回长期记忆
 
 ### Milestone 3 - v2 静态导播台与发布
 
-- [ ] 零构建静态 HTML、原生 JavaScript 与本地静态资源；暗色影像工作站
-- [ ] 阶段配额、照片队列、原因/记忆轨迹、闭眼快报和 Before/After 预览
-- [ ] SSE 事件游标、人工审批与 `/live`；发布只接受 APPROVED 状态
-- [ ] TokenPay 授权、额度恢复与原请求重试 UI；SQLite 持久化 OAuth Key 和重试上下文
-- [ ] 本场调用/费用/单张成本展示；费用缺少平台凭证时显示未定价，不推算实际消费
+- [x] 零构建静态 HTML、原生 JavaScript 与本地静态资源；暗色影像工作站
+- [x] 阶段配额、照片队列、原因/记忆轨迹、闭眼快报和 Before/After 预览
+- [x] SSE 事件游标、人工审批与 `/live`；发布只接受 APPROVED 状态
+- [x] TokenPay 授权、额度恢复与原请求重试 UI；SQLite 持久化 OAuth Key 和重试上下文
+- [x] 本场调用/费用/单张成本展示；费用缺少平台凭证时显示未定价，不推算实际消费
+- [x] FastAPI 单端口页面、静态资源与照片媒体路由通过本地端到端浏览器验收
 
 ### Milestone 4 - 盲测和参赛交付
 

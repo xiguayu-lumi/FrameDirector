@@ -1,0 +1,19 @@
+{
+    "stages":  [
+                   {
+                       "id":  "dark",
+                       "start":  "11:00",
+                       "end":  "11:30",
+                       "venue":  "hall-a",
+                       "notes":  "暗场，禁闪",
+                       "photographer_count":  1
+                   },
+                   {
+                       "id":  "other",
+                       "start":  "11:00",
+                       "end":  "11:30",
+                       "venue":  "hall-b",
+                       "photographer_count":  1
+                   }
+               ]
+}
