@@ -84,7 +84,7 @@
           stageName: item.stage_name || group.stage_name || '未归属',
           stageStart: group.start || meta.start || null,
           stageEnd: group.end || meta.end || null,
-          url: mediaSrc(item.image_url),
+          url: mediaSrc(item.image_url), thumb: mediaSrc(item.thumbnail_url || item.image_url),
           width: item.width || null,
           height: item.height || null,
           capturedAt: item.captured_at || null,
@@ -97,13 +97,27 @@
       }
     }
     state.photos = items;
-    state.groups = groups.map((group) => ({
-      id: group.stage_id ?? group.stage_name,
-      name: group.stage_name || '未归属',
-      start: group.start,
-      end: group.end,
-      items: (group.items || []).filter((i) => i && i.image_url).map((i) => i.photo_id),
-    })).filter((group) => group.items.length);
+    // 多个无法映射到当前阶段名的旧 stage_id 一律按展示名「未归属」合并为唯一一组，
+    // 严禁导航栏并排出现多个「未归属 17 / 未归属 07 / 未归属 01」。
+    const grouped = new Map();
+    for (const group of groups) {
+      const isUnassigned = !group.stage_name?.trim() || group.stage_name.trim() === '未归属';
+      const key = isUnassigned ? '__unassigned__' : group.stage_name;
+      if (!grouped.has(key)) {
+        grouped.set(key, {
+          id: isUnassigned ? 'unassigned' : (group.stage_id ?? group.stage_name),
+          name: isUnassigned ? '未归属' : group.stage_name,
+          start: group.start || null,
+          end: group.end || null,
+          items: [],
+        });
+      }
+      const bucket = grouped.get(key);
+      for (const entry of (group.items || [])) {
+        if (entry && entry.image_url && !bucket.items.includes(entry.photo_id)) bucket.items.push(entry.photo_id);
+      }
+    }
+    state.groups = [...grouped.values()].filter((group) => group.items.length);
     render();
   }
 
@@ -117,7 +131,13 @@
     const total = state.photos.length;
     $('liveMeta').innerHTML = [eventDate ? esc(dateText(eventDate)) : null, total ? `${total} 张已发布` : null].filter(Boolean).join('<br>') || '等待活动信息';
     document.title = name ? `${name} · 实时画廊` : '帧导 · 实时画廊';
-    if (state.kiosk) { $('kioskTitle').textContent = name || ''; }
+    if (state.kiosk) {
+      $('kioskTitle').textContent = name || '';
+      $('galleryMain').hidden=true;
+      $('masthead').hidden=true;
+      startKiosk();
+      return;
+    }
 
     const hasPhotos = total > 0;
     $('standby').hidden = hasPhotos || state.kiosk;
@@ -128,18 +148,18 @@
     if (hasPhotos) {
       const cover = state.photos[0];
       const img = $('coverImage');
-      if (img.dataset.src !== cover.url) {
-        img.dataset.src = cover.url;
+      if (img.dataset.src !== cover.thumb) {
+        img.dataset.src = cover.thumb;
         img.classList.remove('ready');
         img.alt = cover.caption || '精选照片';
-        img.src = cover.url;
+        img.src = cover.thumb;
         const done = () => img.classList.add('ready');
         if (img.decode) img.decode().then(done).catch(done); else img.onload = done;
         $('coverCaptionMeta').textContent = `${cover.stageName} · ${timeText(cover.publishedAt || cover.capturedAt)}`;
       }
       renderStageNav();
       renderGallery();
-      $('colophonText').textContent = `${name || '本场活动'} · 共 ${total} 张 · 由 FrameDirector 实时发布`;
+      $('colophonText').textContent = `${name || '本场活动'} · 共 ${total} 张 · 由帧导 实时发布`;
     } else {
       gallery.innerHTML = '';
     }
@@ -180,7 +200,7 @@
     const ratio = photo.width && photo.height ? `${photo.width} / ${photo.height}` : '4 / 3';
     node.innerHTML = `
       <div class="photo-frame" style="aspect-ratio:${ratio}">
-        <img alt="${esc(photo.caption || photo.stageName)}" decoding="async" loading="${isFirst ? 'eager' : 'lazy'}" src="${esc(photo.url)}">
+        <img alt="${esc(photo.caption || photo.stageName)}" decoding="async" loading="${isFirst ? 'eager' : 'lazy'}" src="${esc(photo.thumb)}">
       </div>
       <figcaption class="photo-caption"><span class="cap">${esc(photo.caption || photo.stageName)}</span><span class="time">${esc(timeText(photo.publishedAt || photo.capturedAt))}</span></figcaption>`;
     const img = node.querySelector('img');
@@ -334,6 +354,7 @@
     if (!wasOn) {
       kiosk.classList.add('on');
       kiosk.setAttribute('aria-hidden', 'false');
+      $('galleryQr').src='/api/live/qr';
       $('kioskUrl').textContent = location.origin + '/live';
     }
     const stage = $('kioskStage');
@@ -341,9 +362,14 @@
     if (stage.dataset.sig !== signature) {
       stage.dataset.sig = signature;
       stage.innerHTML = state.photos.length
-        ? state.photos.map((photo) => `<div class="kiosk-slide"><img src="${esc(photo.url)}" alt="${esc(photo.caption || photo.stageName)}"></div>`).join('')
+        ? state.photos.map((photo) => `<div class="kiosk-slide"><img data-src="${esc(photo.url)}" alt="${esc(photo.caption || photo.stageName)}"></div>`).join('')
         : '<div class="kiosk-slide on"><div class="kiosk-empty">照片即将上线</div></div>';
       const slides = stage.querySelectorAll('.kiosk-slide');
+      const preload = i => {
+        const image=slides[i%slides.length]?.querySelector('img');
+        if(image && !image.hasAttribute('src')) image.src=image.dataset.src;
+      };
+      preload(0);preload(1);
       if (slides.length) slides[0].classList.add('on');
       state.kioskIndex = 0;
       clearInterval(state.kioskTimer);
@@ -353,6 +379,7 @@
         current[state.kioskIndex].classList.remove('on');
         state.kioskIndex = (state.kioskIndex + 1) % current.length;
         current[state.kioskIndex].classList.add('on');
+        preload(state.kioskIndex+1);
       }, 6000);
     }
   }
@@ -369,6 +396,7 @@
   /* 启动                                                                 */
   /* ------------------------------------------------------------------ */
   function bind() {
+    $('coverImage').addEventListener('click',()=>openLightbox(0,$('coverImage')));
     $('lbClose').addEventListener('click', closeLightbox);
     $('lbPrev').addEventListener('click', () => stepLightbox(-1));
     $('lbNext').addEventListener('click', () => stepLightbox(1));

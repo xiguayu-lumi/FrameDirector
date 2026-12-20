@@ -555,6 +555,41 @@ def read_agenda_input(args: argparse.Namespace, payload: dict[str, Any]) -> tupl
     return source, source_path
 
 
+_EXPLICIT_EVENT_NAME_LABELS = r"(?:活动名称|活动|event name|event)"
+_EXPLICIT_EVENT_NAME_STOP = (
+    r"(?:[，,；;|]"
+    r"|摄影师|摄影|器材|设备|场地|地点|时间|备注"
+    r"|venue|equipment|buffer|photographer|date|time|note)"
+)
+
+
+def extract_explicit_event_name(source: str) -> str | None:
+    """只从「活动名称：xxx」「活动：xxx」字段或 Markdown 标题行抽取活动名。
+
+    以摄影师 / 器材 / 场地 / 备注开头的行一律不视为标题；无任何线索时返回 None，
+    由调用方保留既有 event_name 或采用默认活动名。
+    """
+    for line in source.splitlines():
+        match = re.search(
+            rf"^\s*{_EXPLICIT_EVENT_NAME_LABELS}\s*[:：]\s*((?:(?!{_EXPLICIT_EVENT_NAME_STOP}).)+)",
+            line,
+            flags=re.IGNORECASE,
+        )
+        if match:
+            name = match.group(1).strip()
+            if name:
+                return name
+    heading = next(
+        (
+            re.sub(r"^\s{0,3}#{1,6}\s+", "", line).strip()
+            for line in source.splitlines()
+            if re.match(r"^\s{0,3}#{1,6}\s+\S", line)
+        ),
+        None,
+    )
+    return heading if heading and not re.match(r"^(?:摄影师|器材|场地|备注|议程$|流程$|\d{1,2}:)",heading) else None
+
+
 def resolve_event_output(
     source: str, args: argparse.Namespace, payload: dict[str, Any]
 ) -> tuple[str | None, Path, bool | None, str]:
@@ -562,15 +597,9 @@ def resolve_event_output(
     if event_name is not None:
         event_name = require_string(event_name, "event_name")
     if event_name is None:
-        first_heading = next(
-            (
-                re.sub(r"^\s{0,3}#{1,6}\s+", "", line).strip()
-                for line in source.splitlines()
-                if re.match(r"^\s{0,3}#{1,6}\s+\S", line)
-            ),
-            None,
-        )
-        event_name = first_heading or None
+        # 仅接受「活动名称：xxx」/「活动：xxx」显式字段或 Markdown 标题行，
+        # 绝不把摄影师 / 器材 / 场地 / 备注等议程备注行当成活动名。
+        event_name = extract_explicit_event_name(source)
     digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
     default_dir = Path("operations") / slugify(event_name, digest)
     output_value = value_from(args, payload, "output_dir")

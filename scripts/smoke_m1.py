@@ -124,7 +124,12 @@ async def tokenpay_recovery_check() -> None:
         transport=httpx.MockTransport(gateway),
     )
 
+    exchanges=[]
     async def exchange_stub(code: str, verifier: str) -> str:
+        exchanges.append(verifier)
+        if len(exchanges)==1:
+            from backend.llm_client import LLMRequestError
+            raise LLMRequestError("transport interrupted")
         assert code == "smoke-code"
         assert verifier
         return "smoke-test-key"
@@ -160,7 +165,10 @@ async def tokenpay_recovery_check() -> None:
         state = parse_qs(callback.query)["state"][0]
 
         with TestClient(api.app) as web:
+            assert web.get(f"{callback.path}?code=smoke-code&state={state}").status_code==502
             finish = web.get(f"{callback.path}?code=smoke-code&state={state}")
+            assert exchanges[0]==exchanges[1]
+            assert web.get(f"{callback.path}?code=smoke-code&state={state}").status_code==400
             assert finish.status_code == 200
             assert web.get("/api/tokenpay/status").json()["connected"]
             first = web.post("/api/llm/chat", json=request_body)
@@ -292,6 +300,9 @@ def storage_state_machine_check() -> None:
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="framedirector-m1-") as temporary:
         temp = Path(temporary)
+        for name in ("DIRECTOR_ACCESS_KEY","PUBLIC_BASE_URL","TOKENDANCE_API_KEY","TOKENDANCE_MODEL","TOKENDANCE_APP_URL","TOKENDANCE_CALLBACK_URL","FRAMEDIRECTOR_MEMORY_PATH"):
+            os.environ[name]=""
+        os.environ["LLM_PROVIDER"]="tokendance"
         previous_db_path = os.environ.get("FRAMEDIRECTOR_DB")
         os.environ["FRAMEDIRECTOR_DB"] = str(temp / "smoke.sqlite3")
         storage_state_machine_check()
@@ -387,6 +398,7 @@ def main() -> int:
                 "status_file": str(temp / "gallery-status.json"),
                 "decision": "approve",
                 "actor": "smoke-operator",
+                "memory_file":str(temp/"rules.json"),"memory_mirror":str(temp/"mirror.md"),
             },
         )
         assert approval["ok"], approval
@@ -398,6 +410,7 @@ def main() -> int:
             str(photo),
             "--status-file",
             str(temp / "gallery-status-direct.json"),
+            "--memory-file",str(temp/"rules.json"),"--memory-mirror",str(temp/"mirror.md"),
             "--decision",
             "reject",
         )
@@ -413,7 +426,7 @@ def main() -> int:
 
         with TestClient(api.app) as web:
             health = web.get("/api/health").json()
-            assert health == {"status": "ok", "storage": "sqlite-wal"}
+            assert health["status"]=="ok" and health["storage"]=="sqlite-wal" and "mediapipe" in health
             triage_response = web.post(
                 "/api/skills/photo-triager/run",
                 json={"image": str(photo)},
@@ -422,7 +435,7 @@ def main() -> int:
             assert triage_response.json()["ok"] is True
             unknown = web.post("/api/skills/not-a-skill/run", json={})
             assert unknown.status_code == 404
-            with web.stream("GET", "/api/events/stream?after_id=0") as stream:
+            with web.stream("GET", "/api/events/stream?director=1&after_id=0") as stream:
                 assert stream.status_code == 200
                 assert stream.headers["content-type"].startswith("text/event-stream")
                 assert next(stream.iter_lines()).startswith("id:")

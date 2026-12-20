@@ -1,11 +1,6 @@
-#!/usr/bin/env sh
+#!/bin/sh
 set -eu
-
-ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-if [ -x "$ROOT_DIR/.venv/bin/python" ]; then
-    PYTHON="$ROOT_DIR/.venv/bin/python"
-else
-    PYTHON="${PYTHON:-python3}"
-fi
-cd "$ROOT_DIR"
-exec "$PYTHON" -m uvicorn backend.main:app --host "${HOST:-127.0.0.1}" --port "${PORT:-8000}"
+cd "$(dirname "$0")"
+python=${PYTHON:-python3}
+if [ -x .venv/bin/python ]; then python=.venv/bin/python; fi
+exec "$python" scripts/launch.py "$@"

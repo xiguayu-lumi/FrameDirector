@@ -11,7 +11,7 @@
 <header class="topbar">
   <div class="brand">
     <span class="brand-mark" aria-hidden="true">◈</span>
-    <span class="brand-name">FRAME·DIRECTOR</span>
+    <span class="brand-name">帧导</span>
     <span class="brand-divider" aria-hidden="true"></span>
     <span class="session-name" id="sessionName">未初始化活动</span>
     <span class="live-state offline" id="liveState"><i></i><span id="liveStateText">离线</span></span>
@@ -33,8 +33,8 @@
   <div class="topbar-actions">
     <button class="btn btn-ghost" id="exportBtn" title="为当前选中照片导出 Lightroom XMP 边车">XMP 导出</button>
     <button class="btn btn-ghost" id="wrapBtn" title="生成本场复盘并写回长期记忆">场后复盘</button>
-    <button class="btn btn-ghost" id="tokenBtn" title="TokenPay 连接状态">TokenPay</button>
-    <a class="btn btn-ghost" href="/live" target="_blank" rel="noopener">打开 /live ↗</a>
+    <button class="btn btn-ghost" id="tokenBtn" title="TokenPay 连接状态">运行状态</button>
+    <a class="btn btn-ghost" href="/live" target="_blank" rel="noopener">观众画廊 ↗</a>
   </div>
 </header>
 
@@ -64,7 +64,7 @@
       <span class="mono muted queue-meta" id="queueMeta">等待连接</span>
     </div>
     <div class="blink-layer" id="blinkLayer" aria-live="assertive"></div>
-    <div class="photo-grid" id="photoGrid"><div class="empty">正在连接本地导播服务…</div></div>
+    <div class="photo-grid" id="photoGrid"><div class="empty">正在连接导播服务…</div></div>
   </main>
 
   <aside class="inspector" id="inspector">
@@ -76,7 +76,7 @@
     <div id="selectedMetaId" class="mono muted tiny" hidden></div>
 
     <section class="panel" id="comparePanel" hidden>
-      <h2>暗房 Before / After</h2>
+      <h2>暗房前后对比</h2>
       <div class="compare" id="compareBox">
         <img class="compare-after" id="compareAfter" alt="救片后">
         <div class="compare-before-wrap" id="compareBeforeWrap"><img class="compare-before" id="compareBefore" alt="救片前"></div>
@@ -147,7 +147,7 @@
     </div>
     <h3>场后复盘</h3>
     <textarea id="wrapInput" rows="4" placeholder="本场要写入长期记忆的经验，每行一条"></textarea>
-    <div class="dialog-actions"><button class="action-btn primary" id="wrapRunBtn">生成复盘并写回 /init</button></div>
+    <div class="dialog-actions"><button class="action-btn primary" id="wrapRunBtn">生成复盘并写回长期记忆</button></div>
     <pre id="wrapResult" class="mono small" hidden></pre>
   </div>
 </dialog>
@@ -155,7 +155,7 @@
 <dialog id="tokenDialog" class="drawer">
   <form method="dialog" class="dialog-head"><h2>TokenPay 连接</h2><button class="icon-btn" aria-label="关闭">×</button></form>
   <div class="dialog-body">
-    <div id="tokenStatus" class="selected-photo">正在读取连接状态…</div>
+    <div id="runtime" class="selected-photo"></div><div id="tokenStatus" class="selected-photo">正在读取连接状态…</div>
     <div class="dialog-actions">
       <button class="action-btn" id="balanceBtn">读取余额</button>
       <button class="action-btn primary" id="oauthBtn">发起授权</button>
@@ -171,7 +171,7 @@
     <p class="muted">刚才的模型请求因余额不足未完成。请求已完整保存，充值完成后可直接无缝重试，无需重新提交。</p>
     <div class="mono small topup-detail" id="topupDetail"></div>
     <div class="dialog-actions">
-      <button class="action-btn" id="topupBalanceBtn">查看余额</button>
+      <a class="action-btn" href="https://tokendance.space/" target="_blank" rel="noopener">前往平台充值</a><button class="action-btn" id="topupBalanceBtn">查看余额</button>
       <button class="action-btn primary" id="topupRetryBtn">充值完成，无缝重试原请求</button>
     </div>
     <div class="muted small" id="topupHint"></div>
@@ -181,15 +181,25 @@
 <dialog id="reauthDialog" class="modal">
   <div class="modal-card">
     <div class="modal-eyebrow">TokenPay · 需要重新授权</div>
-    <h2>API Key 授权已失效</h2>
+    <h2>密钥需要重新授权</h2>
     <p class="muted">模型请求需要重新授权 TokenPay 后才能继续。授权完成后，可重试原请求。</p>
     <div class="dialog-actions">
-      <button class="action-btn" id="reauthLaterBtn">稍后处理</button>
+      <button class="action-btn" id="quotaRetryBtn" hidden>额度已重置，重试</button><button class="action-btn" id="reauthLaterBtn">稍后处理</button>
       <button class="action-btn primary" id="reauthGoBtn">前往重新授权</button>
     </div>
   </div>
 </dialog>
 
+<dialog id="gate">
+  <form id="loginForm" class="modal-card">
+    <div class="modal-eyebrow">◈　帧导　/　工作区</div>
+    <h2>解锁导播台</h2>
+    <input id="directorKey" type="password" autocomplete="current-password" required placeholder="输入导播口令" aria-label="导播口令">
+    <button class="action-btn primary">解锁</button>
+    <span id="loginStatus" role="alert"></span>
+    <a href="/live">仅观看活动照片 ↗</a>
+  </form>
+</dialog>
 <script src="/assets/app.js"></script>
 </body>
 </html>

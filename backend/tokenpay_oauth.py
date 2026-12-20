@@ -38,10 +38,9 @@ class OAuthStartRequest(BaseModel):
 @router.post("/oauth/start")
 async def oauth_start(body: OAuthStartRequest, request: Request) -> dict[str, str]:
     app_url = os.getenv("TOKENDANCE_APP_URL", "").strip()
-    callback_url = os.getenv(
-        "TOKENDANCE_CALLBACK_URL",
-        "http://127.0.0.1:8000/api/tokenpay/callback",
-    ).strip()
+    base = os.getenv("PUBLIC_BASE_URL","").strip().rstrip("/")
+    local = str(request.base_url).rstrip("/") if request.url.hostname in ("127.0.0.1","localhost","::1") else "http://127.0.0.1:8000"
+    callback_url = (base + "/api/tokenpay/callback" if base else os.getenv("TOKENDANCE_CALLBACK_URL","").strip() or local+"/api/tokenpay/callback")
     if not app_url:
         raise HTTPException(
             status_code=503,
@@ -77,25 +76,32 @@ async def oauth_callback(
     if not code or not state:
         return _callback_page("授权回调缺少 code 或 state，请重新发起授权。", status_code=400)
 
-    pending = consume_oauth_pending(state)
+    pending = consume_oauth_pending(state,peek=True)
     if pending is None or pending["expires_at"] <= datetime.now(timezone.utc).isoformat():
         return _callback_page("授权已过期或 state 无效，请重新发起授权。", status_code=400)
 
+    if pending["app_url"]!=os.getenv("TOKENDANCE_APP_URL","").strip():
+        return _callback_page("归因地址已修改，请重新连接。",status_code=409)
     try:
         key = await exchange_tokenpay_code(code, pending["code_verifier"])
+        save_tokenpay_credentials(key, pending["app_url"],state)
     except (LLMRequestError, ValueError) as exc:
-        return _callback_page(f"TokenPay 换取 API Key 失败：{exc}", status_code=502)
-
-    save_tokenpay_credentials(key, pending["app_url"])
+        if getattr(exc,"status_code",None) in (400,403):
+            consume_oauth_pending(state)
+            return _callback_page("授权码无效或已使用，请重新授权。如曾丢失成功响应，请删除旧密钥。", status_code=400)
+        return _callback_page("换取密钥失败，十分钟内可刷新本页重试。", status_code=502)
     return _callback_page("TokenPay 已连接。可以回到帧导继续操作。")
 
 
 @router.get("/status")
 async def oauth_status() -> dict[str, Any]:
     credentials = load_tokenpay_credentials()
+    url=os.getenv("TOKENDANCE_APP_URL","").strip()
+    mismatch=bool(credentials and credentials["app_url"]!=url)
     return {
-        "connected": credentials is not None
-        or bool(os.getenv("TOKENDANCE_API_KEY", "").strip()),
+        "connected": bool(url and not mismatch and (credentials or os.getenv("TOKENDANCE_API_KEY","").strip())),
+        "binding":"mismatch" if mismatch else "bound" if credentials else "configured" if url else "missing",
+        "app_url":url,"revision":credentials["updated_at"] if credentials else None,
         "storage": "sqlite-wal" if credentials else "environment",
     }
 
@@ -103,7 +109,7 @@ async def oauth_status() -> dict[str, Any]:
 @router.get("/balance")
 async def tokenpay_balance() -> dict[str, Any]:
     api_key = get_active_api_key()
-    if not api_key:
+    if not api_key or not (await oauth_status())["connected"]:
         raise HTTPException(status_code=401, detail="TokenPay is not connected.")
     endpoint = os.getenv(
         "TOKENDANCE_BALANCE_URL",
@@ -113,7 +119,7 @@ async def tokenpay_balance() -> dict[str, Any]:
         try:
             response = await client.get(
                 endpoint,
-                headers={"Authorization": f"Bearer {api_key}"},
+                headers={"Authorization": f"Bearer {api_key}","X-App-URL":os.environ["TOKENDANCE_APP_URL"].strip()},
             )
         except httpx.HTTPError as exc:
             raise HTTPException(

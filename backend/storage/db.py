@@ -98,22 +98,27 @@ def record_cost(
     amount: str | None,
     currency: str | None,
     pricing_source: str,
+    photo_id: str | None = None,
+    trace_id: str | None = None,
+    delta: int | None = None,
+    matched: bool | None = None,
 ) -> bool:
     if pricing_source not in {"provider_receipt", "balance_delta", "unpriced"}:
         raise ValueError("Unsupported pricing source.")
-    if pricing_source != "provider_receipt":
+    if pricing_source == "unpriced":
         amount = None
         currency = None
     elif amount is None or not currency:
         raise ValueError("A priced record requires a provider amount and currency.")
     now = datetime.now(timezone.utc).isoformat()
     with database() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         cursor = connection.execute(
             """
             INSERT OR IGNORE INTO cost_records(
                 request_id,provider,model,input_tokens,output_tokens,
-                amount,currency,pricing_source,created_at
-            ) VALUES(?,?,?,?,?,?,?,?,?)
+                amount,currency,pricing_source,created_at,photo_id
+            ) VALUES(?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 request_id,
@@ -124,17 +129,34 @@ def record_cost(
                 amount,
                 currency,
                 pricing_source,
-                now,
+                now,photo_id,
             ),
         )
+        if cursor.rowcount and (trace_id or delta is not None):
+            connection.execute("INSERT INTO cost_reconciliation VALUES(?,?,?,?)",(request_id,trace_id,delta,matched))
+        connection.commit()
     return cursor.rowcount == 1
 
 
-def save_tokenpay_credentials(api_key: str, app_url: str) -> None:
+def _vault():
+    from cryptography.fernet import Fernet
+    path = database_path().with_suffix(".vault")
+    if not path.exists():
+        with path.open("xb") as f:
+            if os.name!="nt":
+                path.chmod(0o600)
+            f.write(Fernet.generate_key())
+    return Fernet(path.read_bytes())
+
+def save_tokenpay_credentials(api_key: str, app_url: str, state=None) -> None:
     if not api_key.strip() or not app_url.strip():
         raise ValueError("api_key and app_url must be nonempty.")
     now = datetime.now(timezone.utc).isoformat()
     with database() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if state and not connection.execute("DELETE FROM oauth_pending WHERE state=? AND app_url=?",(state,app_url)).rowcount:
+            raise ValueError("授权已被消费")
+        api_key="vault:"+_vault().encrypt(api_key.encode()).decode()
         connection.execute(
             """
             INSERT INTO tokenpay_credentials (id, api_key, app_url, created_at, updated_at)
@@ -146,14 +168,22 @@ def save_tokenpay_credentials(api_key: str, app_url: str) -> None:
             """,
             (api_key, app_url, now, now),
         )
+        connection.commit()
 
 
 def load_tokenpay_credentials() -> dict[str, str] | None:
     with database() as connection:
         row = connection.execute(
-            "SELECT api_key, app_url FROM tokenpay_credentials WHERE id = 1"
+            "SELECT api_key, app_url,updated_at FROM tokenpay_credentials WHERE id = 1"
         ).fetchone()
-    return dict(row) if row else None
+    if not row:
+        return None
+    result=dict(row)
+    if result["api_key"].startswith("vault:"):
+        result["api_key"]=_vault().decrypt(result["api_key"][6:].encode()).decode()
+    else:
+        save_tokenpay_credentials(result["api_key"],result["app_url"])
+    return result
 
 
 def store_oauth_pending(
@@ -174,14 +204,15 @@ def store_oauth_pending(
         )
 
 
-def consume_oauth_pending(state: str) -> dict[str, str] | None:
+def consume_oauth_pending(state: str, *, peek=False) -> dict[str, str] | None:
     with database() as connection:
         connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(
             "SELECT code_verifier, app_url, expires_at FROM oauth_pending WHERE state = ?",
             (state,),
         ).fetchone()
-        connection.execute("DELETE FROM oauth_pending WHERE state = ?", (state,))
+        if not peek:
+            connection.execute("DELETE FROM oauth_pending WHERE state = ?", (state,))
         connection.commit()
     return dict(row) if row else None
 
@@ -234,7 +265,7 @@ def claim_retry_request(request_id: str) -> dict[str, object] | None:
             return None
         if row["expires_at"] <= now:
             connection.execute(
-                "UPDATE llm_retry_requests SET status = 'EXPIRED', updated_at = ? WHERE id = ?",
+                "UPDATE llm_retry_requests SET status = 'EXPIRED', request_payload_json='{}', updated_at = ? WHERE id = ?",
                 (now, request_id),
             )
             connection.commit()
@@ -284,8 +315,9 @@ def update_retry_request(
         connection.execute(
             """
             UPDATE llm_retry_requests
-            SET status = ?, last_error = ?, updated_at = ?
+            SET status = ?, last_error = ?, updated_at = ?,
+                request_payload_json = CASE WHEN ? IN ('COMPLETE','EXPIRED','FAILED') THEN '{}' ELSE request_payload_json END
             WHERE id = ?
             """,
-            (status, last_error, now, request_id),
+            (status, last_error, now, status, request_id),
         )

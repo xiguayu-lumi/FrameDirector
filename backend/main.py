@@ -31,14 +31,24 @@ from .storage.state_machine import record_received
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    if os.getenv('PUBLIC_BASE_URL') and not os.getenv('DIRECTOR_ACCESS_KEY','').strip():
+        raise RuntimeError('公网部署必须设置 DIRECTOR_ACCESS_KEY')
     initialize()
+    app.state.public_frames={}
+    WORK_DIR.mkdir(parents=True,exist_ok=True)
+    INCOMING_DIR.mkdir(parents=True,exist_ok=True)
     await asyncio.to_thread(warm_face_landmarker)
     pipeline = PhotoPipeline(incoming_dir=INCOMING_DIR, work_dir=WORK_DIR, max_concurrency=int(os.getenv('FRAMEDIRECTOR_VLM_CONCURRENCY', '4')))
+    pipeline.recover = wait_for_recovery
+    # Keep WAL open between short transactions to avoid checkpointing on each last close.
+    from .storage.db import connect
+    anchor=connect()
     watcher = asyncio.create_task(pipeline.watch())
     app.state.photo_pipeline = pipeline
     try:
         yield
     finally:
+        anchor.close()
         watcher.cancel()
         try:
             await watcher
@@ -50,7 +60,18 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             await asyncio.gather(*app.state.upload_tasks, return_exceptions=True)
 
 app = FastAPI(title='FrameDirector API', lifespan=lifespan)
+from .access import install
+from .gallery import prepare
+from .pipeline.core import FACE_STATUS
+from .tokenpay_oauth import oauth_status
+from .llm_client import LLMSettings, LLMConfigurationError
+install(app)
 app.include_router(tokenpay_router)
+
+@app.get("/favicon.ico",include_in_schema=False)
+async def favicon():
+    from fastapi import Response
+    return Response(status_code=204)
 MAX_UPLOAD_BYTES = 52428800
 ALLOWED_UPLOAD_SUFFIXES = {'.jpg', '.png', '.tif', '.heic', '.heif', '.jpeg', '.tiff', '.webp'}
 FRONTEND_DIR = PROJECT_ROOT / 'frontend'
@@ -78,6 +99,15 @@ app.mount(
 async def director_console() -> FileResponse:
     return FileResponse(FRONTEND_DIR / 'index.html', media_type='text/html')
 
+@app.get("/api/live/qr",include_in_schema=False)
+def gallery_qr(request: Request):
+    from fastapi import Response
+    import io,qrcode
+    base=os.getenv("PUBLIC_BASE_URL","").strip().rstrip("/") or str(request.base_url).rstrip("/")
+    buf=io.BytesIO()
+    qrcode.make(base+"/live").save(buf,format="PNG")
+    return Response(buf.getvalue(),media_type="image/png")
+
 @app.get('/live', include_in_schema=False)
 @app.get('/live/kiosk', include_in_schema=False)
 async def live_gallery_page() -> FileResponse:
@@ -99,6 +129,21 @@ for _asset_name in ('app.css', 'app.js', 'live.css', 'live.js', 'tokens.css'):
         include_in_schema=False,
         name=f'root_asset_{_asset_name.replace(".", "_")}',
     )
+
+@app.get("/media/public/{name}",include_in_schema=False)
+def public_image(name: str,request: Request):
+    from fastapi import Response
+    if not re.fullmatch(r"[0-9a-f]{64}\.(jpg|webp)",name):
+        raise HTTPException(404)
+    with database() as db:
+        found = db.execute("""SELECT 1 FROM renditions r JOIN photos p ON p.id=r.photo_id
+            WHERE (r.hd=? OR r.thumb=?) AND p.state='PUBLISHED' LIMIT 1""",(name,name)).fetchone()
+    if not found:
+        raise HTTPException(404)
+    headers={"Cache-Control":"public, max-age=31536000, immutable","ETag":'"'+name.split('.')[0]+'"'}
+    if request.headers.get("if-none-match")==headers["ETag"]:
+        return Response(status_code=304, headers=headers)
+    return FileResponse(WORK_DIR/"renditions"/name,headers=headers)
 
 @app.get('/media/{media_path:path}', include_in_schema=False)
 async def media_fallback(media_path: str) -> FileResponse:
@@ -160,8 +205,43 @@ class ChatRequest(BaseModel):
     temperature: 'float' = Field(default=0.2, ge=0, le=2)
     response_format: 'dict[str, Any] | None' = None
 
+_EVENT_NAME_LABELS = r"(?:活动名称|活动|event name|event)"
+_EVENT_NAME_LABEL_STOP = (
+    r"(?:[，,；;|]"
+    r"|摄影师|摄影|器材|设备|场地|地点|时间|备注"
+    r"|venue|equipment|buffer|photographer|date|time|note)"
+)
+_DEFAULT_EVENT_NAME = 'HackFlows S1 · 青岛'
+
+
+def _valid_title(value):
+    if isinstance(value,str) and not re.match(r"^(?:摄影师|器材|场地|备注|未命名活动|议程$|流程$|\d{1,2}:)",value.strip()):
+        return value.strip() or None
+
+def _extract_event_name(source: str) -> str | None:
+    for line in (source or '').splitlines():
+        match = re.search(
+            rf"^\s*{_EVENT_NAME_LABELS}\s*[:：]\s*((?:(?!{_EVENT_NAME_LABEL_STOP}).)+)",
+            line,
+            flags=re.IGNORECASE,
+        )
+        if match:
+            name = match.group(1).strip()
+            if name:
+                return _valid_title(name)
+    heading = next(
+        (
+            re.sub(r'^\s{0,3}#{1,6}\s+', '', line).strip()
+            for line in (source or '').splitlines()
+            if re.match(r'^\s{0,3}#{1,6}\s+\S', line)
+        ),
+        None,
+    )
+    return _valid_title(heading)
+
+
 class SessionInitialize(BaseModel):
-    event_name: 'str'
+    event_name: 'str | None' = None
     agenda: 'dict[str, Any]'
 
 class StageRestoreRequest(BaseModel):
@@ -212,10 +292,34 @@ def _record_event(event_type, payload, *, reason=None):
 
 @app.get('/api/health')
 async def health():
-    return {'status': 'ok', 'storage': 'sqlite-wal'}
+    with database() as db:
+        row = db.execute("""SELECT COUNT(*),AVG(json_extract(fast_result_json,'$.elapsed_ms')),AVG(json_extract(fast_result_json,'$.blink_elapsed_ms'))
+            FROM photos WHERE fast_result_json IS NOT NULL""").fetchone()
+    try:
+        settings = LLMSettings.from_env()
+        ready = settings.base_url and settings.model and (settings.api_key or settings.provider=="local") and (settings.provider!="tokendance" or settings.app_url)
+        vlm = "configured" if ready else "not_configured"
+    except LLMConfigurationError:
+        vlm = "not_configured"
+    return {"status":"ok","storage":"sqlite-wal","mediapipe":dict(FACE_STATUS),
+            "vlm":vlm,"tokenpay_connected":(await oauth_status())["connected"],
+            "processed":row[0],"avg_blink_ms":round(row[2],1) if row[2] is not None else None,"avg_fast_ms":round(row[1],1) if row[1] is not None else None}
 
 @app.post('/api/session/initialize')
 async def initialize_session(body: SessionInitialize):
+    # 锁定议程时活动名按优先级裁决：显式 event_name > 议程内
+    # 「活动名称：xxx」字段 / 标题行 > 保留既有会话活动名 > 默认活动名。
+    # 摄影师 / 器材 / 场地 / 备注开头的行绝不作为活动名。
+    prior_name = None
+    with database() as connection:
+        prior = connection.execute('SELECT event_name FROM app_session WHERE id=1').fetchone()
+        prior_name = prior['event_name'] if prior and isinstance(prior['event_name'], str) else None
+    event_name = (
+        _valid_title(body.event_name) or _valid_title(body.agenda.get('event_name'))
+        or _extract_event_name(body.agenda.get('source_text') or '')
+        or prior_name
+        or _DEFAULT_EVENT_NAME
+    )
     conflicts = _audit_plan(body.agenda)
     blockers = [
         card for card in conflicts
@@ -240,10 +344,10 @@ async def initialize_session(body: SessionInitialize):
                 initialized_at=excluded.initialized_at,
                 updated_at=excluded.updated_at
             """,
-            (body.event_name, json.dumps(body.agenda, ensure_ascii=False), current, now, now),
+            (event_name, json.dumps(body.agenda, ensure_ascii=False), current, now, now),
         )
-    _record_event('session.initialized', {'event_name': body.event_name, 'stages': len(stages)})
-    return {'session': {'event_name': body.event_name}, 'stages': stages}
+    _record_event('session.initialized', {'event_name': event_name, 'stages': len(stages)})
+    return {'session': {'event_name': event_name}, 'stages': stages}
 
 @app.get('/api/session')
 async def get_session():
@@ -377,7 +481,7 @@ async def get_photo(photo_id: str):
     ids = list(dict.fromkeys([*applied_ids, *[item.get('rule_id') for item in read_trace if item.get('rule_id')]]))
     with database() as connection:
         rules = connection.execute(f'SELECT id,revision,rule_json,markdown_text FROM memory_rules WHERE id IN ({",".join(("?" for _ in ids))}) OR source_photo_id=? ORDER BY created_at', (*ids, photo_id)).fetchall() if ids else connection.execute('SELECT id,revision,rule_json,markdown_text FROM memory_rules WHERE source_photo_id=? ORDER BY created_at', (photo_id,)).fetchall()
-    photo['memory_rules'] = [{'rule_id': item['id'], 'revision': item['revision'], 'rule': json.loads(item['rule_json']), 'markdown': item['markdown_text'], 'trace': 'read' if item['id'] in applied_ids else 'write'} for item in rules]
+    photo['memory_rules'] = [{'rule_id': item['id'], 'revision': item['revision'], 'rule': json.loads(item['rule_json']), 'markdown': item['markdown_text'], 'trace': 'applied' if item['id'] in applied_ids else 'read' if item['id'] in ids else 'write'} for item in rules]
     return photo
 
 @app.get('/api/photos/{photo_id}/events')
@@ -417,7 +521,7 @@ async def publish_photo(photo_id: str, body: PublishRequest):
         raise HTTPException(status_code=422, detail={'code': 'expected_state_must_be_approved'})
     with database() as connection:
         photo = connection.execute(
-            'SELECT classification FROM photos WHERE id=?',
+            'SELECT * FROM photos WHERE id=?',
             (photo_id,),
         ).fetchone()
     if photo is None:
@@ -427,6 +531,14 @@ async def publish_photo(photo_id: str, body: PublishRequest):
             status_code=409,
             detail={'code': 'classification_not_publishable'},
         )
+    if photo["state"]=="APPROVED":
+        source=photo["preview_path"] or photo["normalized_path"] or photo["source_path"]
+        if not source or not Path(source).is_file():
+            raise HTTPException(409,detail={"code":"missing_media"})
+        with database() as db:
+            ready = db.execute("SELECT 1 FROM renditions WHERE photo_id=? AND source=?",(photo_id,source)).fetchone()
+        if not ready:
+            await asyncio.to_thread(prepare,photo_id,source,WORK_DIR)
     try:
         row = await asyncio.to_thread(transition_photo, photo_id, PhotoState.PUBLISHED, expected_state=PhotoState.APPROVED, actor='gallery')
     except PhotoNotFound as exc:
@@ -443,7 +555,7 @@ async def publish_photo(photo_id: str, body: PublishRequest):
     return {'photo_id': photo_id, 'state': row['state'], 'event_id': event['id']}
 
 @app.get('/api/live')
-async def live_gallery():
+def live_gallery():
     with database() as connection:
         session = connection.execute(
             'SELECT event_name,agenda_json FROM app_session WHERE id=1'
@@ -452,7 +564,7 @@ async def live_gallery():
             """
             SELECT id,stage_id,normalized_path,preview_path,source_path,
                    capture_time,metadata_json,vlm_result_json,updated_at
-            FROM photos WHERE state='PUBLISHED'
+                   ,r.hd,r.thumb FROM photos LEFT JOIN renditions r ON r.photo_id=photos.id WHERE state='PUBLISHED'
             ORDER BY updated_at DESC,id
             """
         ).fetchall()
@@ -504,11 +616,16 @@ async def live_gallery():
         width = width if isinstance(width, int) and not isinstance(width, bool) and width > 0 else None
         height = height if isinstance(height, int) and not isinstance(height, bool) and height > 0 else None
         image_path = row['preview_path'] or row['normalized_path'] or row['source_path']
+        if not row["hd"] and (not image_path or not Path(image_path).is_file()):
+            import logging
+            logging.warning("已发布照片缺少可读副本 %s",row["id"])
+            continue
+        hd,thumb = (row['hd'],row['thumb']) if row['hd'] else prepare(row['id'],image_path,WORK_DIR)
         items.append({
             'photo_id': row['id'],
             'stage_id': row['stage_id'],
             'stage_name': stage_names.get(str(row['stage_id'])) if row['stage_id'] else None,
-            'image_url': _media_url(image_path),
+            'image_url': '/media/public/'+hd, 'thumbnail_url':'/media/public/'+thumb,
             'width': width,
             'height': height,
             'captured_at': row['capture_time'],
@@ -589,7 +706,7 @@ async def costs(
             clauses.append('created_at<=?')
             values.append(date_to)
         where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
-        rows = connection.execute(f'SELECT * FROM cost_records{where}', values).fetchall()
+        rows = connection.execute(f'SELECT cost_records.*,r.balance_delta_micro_cny,r.matches_receipt FROM cost_records LEFT JOIN cost_reconciliation r USING(request_id){where}', values).fetchall()
     priced = [
         row for row in rows
         if row['amount'] is not None and row['currency']
@@ -604,12 +721,13 @@ async def costs(
             per_photo_map.setdefault(row['photo_id'], []).append(row)
     return {
         'calls': len(rows),
+        'reconciliation': [dict(request_id=r['request_id'],balance_delta_micro_cny=r['balance_delta_micro_cny'],matches_receipt=r['matches_receipt']) for r in rows if r['balance_delta_micro_cny'] is not None],
         'priced_calls': len(priced),
         'input_tokens': sum(row['input_tokens'] or 0 for row in rows) if rows else None,
         'output_tokens': sum(row['output_tokens'] or 0 for row in rows) if rows else None,
         'total_cost': total,
         'currency': next(iter(currencies)) if len(currencies) == 1 else None,
-        'pricing_status': 'priced' if total is not None else 'unpriced',
+        'pricing_status': ('priced' if len(priced)==len(rows) else 'partial') if total is not None else 'unpriced',
         'per_photo': [
             {
                 'photo_id': photo_id,
@@ -716,14 +834,17 @@ def _conflict_resolution_id(card):
 
 @app.post('/api/plan/audit')
 async def audit_plan(body: dict[str, Any]):
+    return await apply_audit(body)
+
+async def apply_audit(body,answer=None):
     agenda = body.get('agenda', body)
     if not (isinstance(agenda, dict) and isinstance(agenda.get('stages', []), list)):
         raise HTTPException(status_code=422, detail={'code': 'invalid_agenda'})
     cards = _audit_plan(agenda)
     model_audit = 'not_configured'
     try:
-        client = LLMClient.from_env(api_key_override=get_active_api_key())
-        result = await client.chat([{'role': 'system', 'content': 'Audit the supplied event photo plan for concrete conflicts and lighting risks. Return JSON only as {"conflicts":[{"code":string,"severity":"blocker"|"warning","message":string,"stage_id":string|null}]} . Do not invent facts.'}, {'role': 'user', 'content': json.dumps(agenda, ensure_ascii=False)}], temperature=0, response_format={'type': 'json_object'})
+        client = LLMClient.from_env()
+        result = answer or await client.chat([{'role': 'system', 'content': 'Audit the supplied event photo plan for concrete conflicts and lighting risks. Return JSON only as {"conflicts":[{"code":string,"severity":"blocker"|"warning","message":string,"stage_id":string|null}]} . Do not invent facts.'}, {'role': 'user', 'content': json.dumps(agenda, ensure_ascii=False)}], temperature=0, response_format={'type': 'json_object'})
         audited = ConflictAudit.model_validate_json(result.content)
         known = {(card.get('code'), card.get('stage_id'), card.get('message')) for card in cards}
         for card in audited.conflicts:
@@ -735,8 +856,12 @@ async def audit_plan(body: dict[str, Any]):
                 cards.append(normalized)
                 known.add(key)
         model_audit = 'complete'
-    except (ValueError, RuntimeError):
+    except LLMConfigurationError:
         model_audit = 'not_configured'
+    except LLMRequestError as exc:
+        if exc.recovery_action:
+            return recovery_response(exc,context={'kind':'audit','body':body})
+        model_audit = f'failed:{exc.status_code}'
     except Exception as exc:
         model_audit = f'failed:{type(exc).__name__}'
     resolved = agenda.get('operator_resolved_conflicts', [])
@@ -755,97 +880,34 @@ async def audit_plan(body: dict[str, Any]):
 
 @app.post('/api/plan/patch')
 async def patch_plan(body: PlanPatchRequest):
+    return await apply_patch_plan(body)
+
+async def apply_patch_plan(body,answer=None):
+    from .replan import plan
     with database() as connection:
-        row = connection.execute('SELECT agenda_json FROM app_session WHERE id=1').fetchone()
-    if body.base_agenda is None and row is None:
+        row = connection.execute('SELECT agenda_json,current_stage_id FROM app_session WHERE id=1').fetchone()
+    if row is None or not row['agenda_json']:
         raise HTTPException(
             status_code=409,
             detail={'code': 'session_not_initialized', 'message': '请先初始化活动议程。'},
         )
-    before = body.base_agenda if body.base_agenda is not None else json.loads(row['agenda_json']) if row else {}
-    after = json.loads(json.dumps(before))
-    stages = after.get('stages', [])
-    text = body.change.casefold()
-    duration_match = re.search(r'(\d{1,3})\s*(?:分钟|min)', text)
-    duration_intent = any(term in text for term in ('拖堂', '延时', '顺延'))
-    relocation_intent = any(term in text for term in ('下雨', '室外', '大厅'))
-    if duration_intent and not duration_match:
-        raise HTTPException(
-            status_code=422,
-            detail={
-                'code': 'duration_required',
-                'message': '无法确定顺延时长，请明确提供分钟数。',
-                'prompt': '例如：开场拖堂 20 分钟。',
-            },
-        )
-    if not duration_intent and not relocation_intent:
-        raise HTTPException(
-            status_code=422,
-            detail={
-                'code': 'change_not_understood',
-                'message': '未能从突发指令中解析出支持的议程变更。',
-                'prompt': '请说明“拖堂 N 分钟”或“大合影改到大厅”等具体变更。',
-                'supported_changes': ['拖堂 N 分钟', '下雨后将合影改到大厅'],
-            },
-        )
-    changed = False
-    if duration_intent and duration_match:
-        minutes = int(duration_match.group(1))
-        if minutes <= 0:
-            raise HTTPException(
-                status_code=422,
-                detail={'code': 'invalid_duration', 'message': '顺延分钟数必须大于零。'},
-            )
-        shifted_stages = 0
-        for stage in stages:
-            if stage.get('start') and stage.get('end'):
-                for key in ('start', 'end'):
-                    try:
-                        parsed = datetime.strptime(stage[key], '%H:%M') + timedelta(minutes=minutes)
-                        stage[key] = parsed.strftime('%H:%M')
-                    except (ValueError, TypeError):
-                        break
-                else:
-                    shifted_stages += 1
-        if not shifted_stages:
-            raise HTTPException(
-                status_code=422,
-                detail={
-                    'code': 'schedule_missing',
-                    'message': '议程中没有可顺延的有效开始和结束时间。',
-                    'prompt': '请先补全活动阶段时间，再提交顺延指令。',
-                },
-            )
-        after.setdefault('risks', []).append('议程拖堂导致下游时间整体顺延，请现场确认。')
-        changed = True
-    if relocation_intent:
-        relocated = 0
-        for stage in stages:
-            if '合影' in json.dumps(stage, ensure_ascii=False):
-                stage['venue'] = '大厅'
-                stage['flash_allowed'] = False
-                stage.setdefault('risks', []).append('雨天转入大厅；禁闪条件待现场确认曝光方案。')
-                relocated += 1
-        if not relocated:
-            raise HTTPException(
-                status_code=422,
-                detail={
-                    'code': 'target_stage_not_found',
-                    'message': '议程中没有可识别的合影阶段，未应用场地变更。',
-                    'prompt': '请在议程中标明“合影”，或明确目标阶段后重试。',
-                },
-            )
-        changed = True
-    if not changed:
-        raise HTTPException(
-            status_code=422,
-            detail={'code': 'change_not_applied', 'message': '未修改议程，未保存此次变更。'},
-        )
-    diff = {'change': body.change, 'before': before, 'after': after}
+    before = json.loads(row["agenda_json"]) if row else {}
+    if body.base_agenda is not None and body.base_agenda!=before:
+        raise HTTPException(409,detail={"code":"stale_agenda","message":"议程已更新，请刷新后重试。"})
+    try:
+        after,delta,source=await plan(before,body.change,row["current_stage_id"],answer)
+    except LLMRequestError as exc:
+        if exc.recovery_action:
+            return recovery_response(exc,context={"kind":"patch","base_agenda":before,"change":body.change})
+        raise HTTPException(502,"模型调用失败，未变更议程。") from exc
+    except ValueError as exc:
+        raise HTTPException(422,"变更格式无效，未变更议程。") from exc
+    diff = {"change":body.change,"before":before,"after":after,"edits":delta,"source":source}
     now = datetime.now(timezone.utc).isoformat()
     with database() as connection:
         connection.execute('BEGIN IMMEDIATE')
-        connection.execute('UPDATE app_session SET agenda_json=?,updated_at=? WHERE id=1', (json.dumps(after, ensure_ascii=False), now))
+        if not connection.execute("UPDATE app_session SET agenda_json=?,updated_at=? WHERE id=1 AND agenda_json=? AND current_stage_id IS ?",(json.dumps(after,ensure_ascii=False),now,row["agenda_json"],row["current_stage_id"])).rowcount:
+            raise HTTPException(409,"议程已变更，请重试。")
         cursor = connection.execute("INSERT INTO events(event_type,actor,reason,payload_json,created_at) VALUES('plan.patched','operator',?,?,?)", (body.change, json.dumps(diff, ensure_ascii=False), now))
         connection.commit()
     return {'diff': diff, 'event_id': cursor.lastrowid, 'conflicts': _audit_plan(after)}
@@ -892,7 +954,9 @@ async def upload_photo(file: UploadFile = File(...)):
     if suffix not in ALLOWED_UPLOAD_SUFFIXES:
         raise HTTPException(status_code=400, detail={'code': 'unsupported_format'})
     INCOMING_DIR.mkdir(parents=True, exist_ok=True)
-    destination = INCOMING_DIR / f'{uuid.uuid4().hex}{suffix}'
+    upload_dir = INCOMING_DIR / "uploads"
+    upload_dir.mkdir(exist_ok=True)
+    destination = upload_dir / f'{uuid.uuid4().hex}{suffix}'
     digest = hashlib.sha1()
     size = 0
     try:
@@ -917,7 +981,7 @@ async def upload_photo(file: UploadFile = File(...)):
             code = 'unsupported_format' if str(exc).startswith('unsupported_format:') else 'decode_failed'
             raise HTTPException(status_code=400, detail={'code': code, 'message': str(exc)}) from exc
         try:
-            photo_id, created = record_received(digest.hexdigest(), str(destination), metadata={'ingest': 'upload_api', 'bytes': size})
+            photo_id, created = await asyncio.to_thread(record_received,digest.hexdigest(), str(destination), metadata={'ingest': 'upload_api', 'bytes': size})
         except OSError as exc:
             raise HTTPException(status_code=500, detail={'code': 'upload_storage_failed'}) from exc
         if not created:
@@ -942,27 +1006,43 @@ async def run_skill_endpoint(skill_name: str, payload: dict[str, Any]):
         response['error'] = {'code': 'skill_failed', 'message': f'Skill \'{skill_name}\' exited with code {result.exit_code}.'}
     return JSONResponse(status_code=200 if result.exit_code == 0 else 502, content=response)
 
+_waiting = {}
+
+async def wait_for_recovery(error,photo_id):
+    key=secrets.token_urlsafe(18)
+    _store_retry_request(key,error,{"kind":"vlm","photo_id":photo_id})
+    future=asyncio.get_running_loop().create_future()
+    _waiting[key]=(future,error.recovery_action)
+    try:
+        return await asyncio.wait_for(future,timeout=1800)
+    except asyncio.TimeoutError:
+        update_retry_request(key,"EXPIRED")
+        raise error
+    finally:
+        _waiting.pop(key,None)
+
+@app.get("/api/llm/pending")
+async def pending_inference():
+    return [{"request_id":key,"recovery_action":action} for key,(future,action) in _waiting.items() if not future.done()]
+
+def recovery_response(exc, request_id=None,context=None):
+    if not request_id:
+        request_id=secrets.token_urlsafe(18)
+        _store_retry_request(request_id,exc,context)
+    status,code={"top_up_balance":(402,"insufficient_balance"),
+                 "reauthorize_api_key":(401,"reauthorization_required"),
+                 "api_key_quota":(429,"api_key_quota")}[exc.recovery_action]
+    return JSONResponse(status_code=status,content={"error":{"code":code,"message":str(exc),
+        "request_id":request_id,"retry_url":f"/api/llm/retry/{request_id}","recovery_action":exc.recovery_action}})
+
 @app.post('/api/llm/chat')
 async def llm_chat(body: ChatRequest):
     try:
-        client = LLMClient.from_env(api_key_override=get_active_api_key())
+        client = LLMClient.from_env()
         result = await client.chat(body.messages, model=body.model, temperature=body.temperature, response_format=body.response_format)
     except LLMRequestError as exc:
-        if exc.needs_top_up and exc.request_payload is not None:
-            request_id = secrets.token_urlsafe(18)
-            _store_retry_request(request_id, exc)
-            return JSONResponse(status_code=402, content={'error': {'code': 'insufficient_balance', 'message': str(exc), 'recovery_action': 'top_up_balance', 'request_id': request_id, 'retry_url': f'/api/llm/retry/{request_id}'}})
-        if exc.needs_reauthorization:
-            return JSONResponse(
-                status_code=401,
-                content={
-                    'error': {
-                        'code': 'reauthorization_required',
-                        'message': str(exc),
-                        'recovery_action': 'reauthorize_api_key',
-                    }
-                },
-            )
+        if exc.recovery_action:
+            return recovery_response(exc)
         return JSONResponse(status_code=exc.status_code or 502, content={'error': {'code': 'model_request_failed', 'message': str(exc), 'recovery_action': exc.recovery_action}})
     except (ValueError, RuntimeError) as exc:
         return JSONResponse(status_code=503, content={'error': {'code': 'model_not_configured', 'message': str(exc)}})
@@ -976,13 +1056,29 @@ async def retry_llm_chat(request_id: str):
         if existing and existing['status'] == 'RETRYING':
             return JSONResponse(status_code=409, content={'error': {'code': 'retry_in_progress', 'message': 'This saved model request is already being retried.', 'request_id': request_id}})
         return JSONResponse(status_code=404, content={'error': {'code': 'retry_expired', 'message': 'The saved request is missing or expired. Submit it again.'}})
-    request_payload = entry['request_payload']
+    record = entry["request_payload"]
+    if record.get("provider")!=os.getenv("LLM_PROVIDER","tokendance") or record.get("app_url")!=os.getenv("TOKENDANCE_APP_URL"):
+        update_retry_request(request_id,"FAILED")
+        raise HTTPException(409,"模型通道或归因已变更，请重新发起请求。")
+    request_payload=record["payload"]
+    context=record["context"]
     previous_error = LLMRequestError(str(entry.get('last_error') or 'Retrying saved request after TokenPay recovery.'), status_code=402, recovery_action='top_up_balance', request_payload=request_payload)
     try:
-        client = LLMClient.from_env(api_key_override=get_active_api_key())
+        client = LLMClient.from_env()
+        if context.get("kind")=="vlm":
+            if request_id not in _waiting:
+                update_retry_request(request_id,"EXPIRED")
+                raise HTTPException(409,"审片任务已结束，无法继续。")
+            client.photo_id=context["photo_id"]
         result = await client.retry(previous_error)
     except LLMRequestError as exc:
-        update_retry_request(request_id, 'PENDING_PAYMENT' if exc.needs_top_up else 'FAILED', last_error=str(exc))
+        update_retry_request(request_id, 'PENDING_PAYMENT' if exc.recovery_action else 'FAILED', last_error=str(exc))
+        if exc.recovery_action:
+            if request_id in _waiting:
+                _waiting[request_id]=(_waiting[request_id][0],exc.recovery_action)
+            return recovery_response(exc,request_id)
+        if request_id in _waiting and not _waiting[request_id][0].done():
+            _waiting[request_id][0].set_exception(exc)
         error_code = (
             'insufficient_balance'
             if exc.needs_top_up
@@ -996,14 +1092,21 @@ async def retry_llm_chat(request_id: str):
         update_retry_request(request_id, 'PENDING_PAYMENT', last_error=str(exc))
         return JSONResponse(status_code=503, content={'error': {'code': 'model_not_configured', 'message': str(exc)}})
     update_retry_request(request_id, 'COMPLETE')
+    if request_id in _waiting and not _waiting[request_id][0].done():
+        _waiting[request_id][0].set_result(result)
+        return {"resumed":True}
+    if context.get("kind")=="patch":
+        return await apply_patch_plan(PlanPatchRequest(**context),result)
+    if context.get("kind")=="audit":
+        return await apply_audit(context["body"],result)
     return JSONResponse(content={'content': result.content, 'model': result.model, 'dev_fallback': result.is_fallback})
 
-def _store_retry_request(request_id, error):
+def _store_retry_request(request_id, error, context=None):
     if error.request_payload is None:
         raise ValueError('Cannot persist a retry request without its request payload.')
     model = str(error.request_payload.get('model', ''))
     expires_at = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
-    create_retry_request(request_id, error.request_payload, model, expires_at, str(error))
+    create_retry_request(request_id, {"payload":error.request_payload,"context":context or {},"app_url":os.getenv("TOKENDANCE_APP_URL"),"provider":os.getenv("LLM_PROVIDER","tokendance")}, model, expires_at, str(error))
 
 def _urlize_event_value(value):
     """Recursively replace local file paths in event payloads with /media/* URLs."""
@@ -1016,13 +1119,34 @@ def _urlize_event_value(value):
     return value
 
 
+def _public_events(after):
+    with database() as db:
+        return db.execute("SELECT id,photo_id FROM events WHERE to_state='PUBLISHED' AND id>? ORDER BY id LIMIT 200",(after,)).fetchall()
+
+async def _shared_public_events(cursor):
+    loop=asyncio.get_running_loop()
+    cache=app.state.public_frames
+    previous=cache.get(cursor)
+    if previous and previous[0]>loop.time():
+        return await asyncio.shield(previous[1])
+    task=asyncio.create_task(asyncio.to_thread(_public_events,cursor))
+    if len(cache)>=128:
+        cache.pop(next(iter(cache)))
+    cache[cursor]=(loop.time()+0.4,task)
+    return await asyncio.shield(task)
+
 async def _event_stream(request, after_id):
+    private = request.query_params.get("director")=="1"
     cursor = after_id
     keepalive_at = asyncio.get_running_loop().time() + 15
     while not await request.is_disconnected():
-        events = await asyncio.to_thread(list_events, after_id=cursor, limit=200)
+        events = await asyncio.to_thread(list_events, after_id=cursor, limit=200) if private else await _shared_public_events(cursor)
         for event in events:
             cursor = int(event['id'])
+            if not private:
+                public = dict(event_id=cursor,photo_id=event["photo_id"],to_state="PUBLISHED")
+                yield f'id: {cursor}\nevent: photo.state_changed\ndata: {json.dumps(public)}\n\n'
+                continue
             try:
                 payload = json.loads(str(event['payload_json']))
             except (TypeError, json.JSONDecodeError):

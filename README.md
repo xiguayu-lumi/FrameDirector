@@ -1,82 +1,77 @@
-# FrameDirector · 活动照片直播 AI 导播 Agent
+# 帧导 · FrameDirector
 
-FrameDirector 是面向活动摄影师的**本地活动照片直播导播 Agent**：场前排程与冲突自检 → 场中静默接图、闭眼快报、快慢双车道分拣 → 缺口自动暗房救片与 Critic 复评 → 突发变更局部重排 → 人工审批上杂志画廊与 XMP / 复盘交付。四个标准 Skill 可由 AStudio Agent 直接触发，也可经 FastAPI 白名单分发。
+活动摄影师把照片拖进导播台，帧导在本机检查清晰度、曝光和闭眼，摄影师审片放行后，观众就能在手机画廊里看到新照片。
 
-## 核心实测指标
+<img src="docs/assets/director.jpg" width="100%" alt="桌面导播台，五阶段议程、十张样片和审片详情">
 
-| 指标 | 实测结果 |
-| --- | --- |
-| 分项 E2E 验收 | 25 PASS / 0 FAIL / 0 SKIP |
-| 本地快车道落库 | `FAST_SCORED` 0.657s |
-| 真实人脸闭眼 | `HF_059` 14 人 / 5 闭眼；`HF_065` 0 人 / 0 闭眼（误报清零） |
-| Lightroom 交付 | 标准 `xmp:Label` XMP 边车 |
-| 记账边界 | `cost_records` 落库，无凭证时诚实标 `unpriced` |
-| 原生实据 | 7 节点一键归档于 `docs/evidence/` |
+<p align="center">
+  <img src="docs/assets/live.jpg" width="75%" alt="暖白观众画廊与分阶段索引">
+  <img src="docs/assets/mobile.jpg" width="21.6%" alt="390 × 844 手机视口的画廊">
+</p>
 
-## 四 Skill 架构
+## 60 秒极速体验（Windows / macOS / Docker 三选一）
 
-```text
-议程 -> event-planner -> 拍摄计划 + 确定性冲突自检
-照片 -> photo-triager -> photo-rescuer -> gallery-publisher
-                      \-> SQLite WAL 照片状态 + 不可变 events
-AStudio Agent / CLI ----------------^
-FastAPI 白名单分发 + /live 脱敏画廊 + /api/costs 记账
+先拉取 v3 分支。需要 Git 和 Python 3.11（含 venv、pip），Docker 用户只需 Git 和 Docker。首次安装依赖或构建镜像可能超过 60 秒，之后可复用环境。
+
+```sh
+git clone --depth 1 --branch feat/v3-cloud-evolution https://github.com/xiguayu-lumi/FrameDirector.git
+cd FrameDirector
 ```
 
-- `skills/event-planner/`：议程→可追溯拍摄计划，`audit_conflicts()` 拦截禁闪+暗场、单人跨会场撞车、大合影零缓冲、LED/彩光，并出 `backlight` 预警。
-- `skills/photo-triager/`：本地 CV 原始指标（亮度、裁剪计数、Laplacian 方差），不编质量分数。
-- `skills/photo-rescuer/`：原图只读，LAB L 通道 CLAHE + 条件白平衡，Critic 数值闸门，未达标自动回滚。
-- `skills/gallery-publisher/`：人工 `approve/reject` 闸门，双写 SQLite 规则与 `/init` 镜像，只记状态、不上传发布。
-
-## 一键启动
-
-要求 Python 3.11+。首次准备虚拟环境：
+**Windows · PowerShell**
 
 ```powershell
-python -m venv .venv
-.venv\Scripts\python -m pip install -r requirements.txt
+powershell -NoProfile -ExecutionPolicy Bypass -File .\start_framedirector.ps1 -Demo
+# 普通启动时去掉 -Demo
+# .\start_framedirector.ps1
 ```
 
-Windows 一键启动（自动用 `.venv` 起服务并打印局域网地址）：
+已允许执行脚本时可直接运行 `.\start_framedirector.ps1 -Demo`。
 
-```powershell
-.\scripts\start_framedirector.ps1
+**macOS / Linux**
+
+```sh
+./start.sh --demo
+# 普通启动
+# ./start.sh
 ```
 
-启动后：
+**Docker · 本机体验**
 
-- 导播台（本机）：`http://127.0.0.1:8000/`
-- 观众画廊（局域网）：`http://<本机局域网IP>:8000/live`
-- 服务默认监听 `0.0.0.0:8000`；可用 `HOST`、`PORT` 环境变量覆盖。`FRAMEDIRECTOR_DB` 指定 SQLite 文件位置。
-
-## Skill 直调
-
-四个 Skill 均支持终端参数与 `--json-stdin`（另支持 `--json-file`，规避 PowerShell 中文管道乱码）：
-
-```powershell
-python skills/event-planner/run.py --help
-python skills/photo-triager/run.py --help
-python skills/photo-rescuer/run.py --help
-python skills/gallery-publisher/run.py --help
+```sh
+docker build -f deploy/Dockerfile -t framedirector .
+docker run --rm -p 127.0.0.1:8000:8000 framedirector python scripts/launch.py --container --demo
+# 普通启动，用命名卷保存数据
+# docker run --rm -p 127.0.0.1:8000:8000 -v framedirector-data:/app/data framedirector python scripts/launch.py --container
 ```
 
-HTTP 分发入口：`POST /api/skills/{skill_name}/run`（仅允许仓库 allowlist 内的 Skill）。
+看到 `Application startup complete` 后打开 [导播台](http://127.0.0.1:8000/) 和 [观众画廊](http://127.0.0.1:8000/live)。在「待审批」中选一张，点「通过并发布」，看画廊从 5 张变成 6 张。另有 [大屏轮播](http://127.0.0.1:8000/live/kiosk) 和 [健康检查](http://127.0.0.1:8000/api/health)。
 
-## 验收与实据
+- **演示模式**每次新建临时活动。内置生成器绘制 10 张合成婚礼样片，按已知来源分到 5 个阶段。应用完成真实像素检测后，演示脚本审批并发布其中 5 张。正常退出后清理，别在这里保存正式活动。
+- **普通模式**按 Ctrl+C 停止演示，再运行对应的普通命令。首次打开可录入议程，拖入照片或放进 `incoming_photos/`（Docker 内为 `/app/data/incoming`）。原图保留，处理副本与数据库写入 `data/`。
+- **本机默认免密**。未配置大模型时，健康检查显示 `vlm: not_configured`，本地检测与审批照常工作，阶段不确定的实拍照片归入「未归属」。请勿把免密端口暴露到公网。
 
-- 生成 30 个确定性合成盲测样本：`python scripts/generate_adversarial_set.py`（输出 `tests/fixtures/adversarial/`）。
-- 分项验收：`python scripts/verify_e2e.py`（当前 25/25 全绿）。
-- 一键 7 节点实据采集：按 `docs/ASTUDIO_EVIDENCE.md` 执行，产物落盘 `docs/evidence/framedirector-evidence-<时间戳>/`。
+脚本自动创建 `.venv`、安装依赖并校验仓库内的 MediaPipe 模型。可用 `PYTHON` 指定解释器、`PORT` 改端口。模型缺失或损坏时运行 `git restore -- models/face_landmarker.task`。Linux 精简系统可能需要额外安装 OpenGL、GLib 和 PortAudio 运行库，可参照 [Dockerfile](deploy/Dockerfile)。
 
-## 交付导航
+## 四个 AStudio Skills
 
-- 案例卡（全绿进攻版）：[docs/CASE_CARD.md](CASE_CARD.md)
-- 路演反杀口径：[docs/JUDGE_QA_CHEATSHEET.md](docs/JUDGE_QA_CHEATSHEET.md)
-- 实据采集清单：[docs/ASTUDIO_EVIDENCE.md](docs/ASTUDIO_EVIDENCE.md)
-- 原生实据目录：[docs/evidence/](docs/evidence/)
+FastAPI 同时提供导播台、画廊和 API。SQLite WAL 保存状态与事件，SSE 把进度送到浏览器。四个入口均支持命令行与 `--json-stdin`。
 
-## 诚实边界
+| 环节 | Skill | 主要工作 |
+| --- | --- | --- |
+| 场前 | [event-planner](skills/event-planner/SKILL.md) | 保留议程来源，检查时间与拍摄条件冲突 |
+| 接图 | [photo-triager](skills/photo-triager/SKILL.md) | 计算像素指标，流水线再做闭眼检测与连拍分组 |
+| 救片 | [photo-rescuer](skills/photo-rescuer/SKILL.md) | 仅调整副本，复评未通过就回滚 |
+| 交付 | [gallery-publisher](skills/gallery-publisher/SKILL.md) | 记录明确的审批决定，服务端另行发布到画廊 |
 
-- VLM 语义分类在无真实密钥时显式降级为 `not_configured`，不拿假分类充数；真实密钥接入后即可激活。
-- `cost_records` 无平台计费凭证时显示 `unpriced`，不造数；真实记账需唯一 `TOKENDANCE_APP_URL` 与用户授权。
-- 不要提交密钥：`.env`、`data/` 与临时数据库已被 `.gitignore` 拦截。
+## v3 本地实测
+
+2026-12-20 的隔离验收中，端到端 **31/31 通过**，无跳过。单张从上传到首次像素快报 **0.22 秒**，同次闭眼复核用时 2.447 秒。40 线程登记和 20 线程并发上传测试中，SQLite **0 次锁报错**。测试未接入收费模型，结果随硬件、分辨率和负载变化。
+
+[查看验收脚本](scripts/verify_e2e.py) · [69 张现场照片压测报告](docs/V3_BENCHMARK_REPORT.md) · [赛事原始快照](https://github.com/xiguayu-lumi/FrameDirector/tree/v2.1-hackflows-s1)
+
+## 进阶接入与部署
+
+- [TokenDance 与 AStudio 真实 VLM](docs/TOKENDANCE_INTEGRATION.md) · [环境变量模板](.env.example)。普通模式可按需配置凭证，启用前请确认照片允许发送给服务商。
+- [云端部署与 HTTPS](docs/CLOUD_DEPLOY.md)。使用独立的 `DIRECTOR_ACCESS_KEY` 保护导播台，观众无需登录。
+- [API 契约](backend/API_CONTRACT.md) · [完整验收入口](scripts/verify_v3_suite.py)。完整复测另需 `requirements-qa.txt`、Chromium 与未随仓库分发的现场样片。

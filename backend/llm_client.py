@@ -77,13 +77,9 @@ class LLMSettings:
                 "LLM_PROVIDER must be tokendance, openai_compatible, or local."
             )
 
-        base_url = os.getenv(
-            "LLM_BASE_URL",
-            "https://tokendance.space/gateway/v1"
-            if provider == "tokendance"
-            else "",
-        ).strip().rstrip("/")
-        astudio_model = os.getenv("ASTUDIO_MODEL", "spark-x2.6").strip()
+        base_url = (os.getenv("TOKENDANCE_BASE_URL","https://tokendance.space/gateway/v1") if provider=="tokendance"
+                    else os.getenv("ASTUDIO_BASE_URL") or os.getenv("LLM_BASE_URL","")).strip().rstrip("/")
+        astudio_model = (os.getenv("ASTUDIO_MODEL") or os.getenv("LLM_MODEL","")).strip()
         tokendance_model = os.getenv("TOKENDANCE_MODEL", "").strip()
         model = tokendance_model if provider == "tokendance" else astudio_model
         if provider == "tokendance" and not model:
@@ -101,18 +97,13 @@ class LLMSettings:
             from .storage.db import load_tokenpay_credentials
 
             stored_credentials = load_tokenpay_credentials()
-        api_key = (
-            api_key_override
-            or (stored_credentials or {}).get("api_key")
-            or env_key
-            or os.getenv("LLM_API_KEY", "").strip()
-            or None
-        )
-        app_url = (
-            (stored_credentials or {}).get("app_url")
-            or os.getenv("TOKENDANCE_APP_URL", "").strip()
-            or None
-        )
+        app_url=os.getenv("TOKENDANCE_APP_URL","").strip() or None
+        if stored_credentials and stored_credentials["app_url"]!=app_url:
+            raise LLMConfigurationError("归因地址与授权记录不一致，请重新连接。")
+        api_key = api_key_override or ((stored_credentials or {}).get("api_key") or env_key if provider=="tokendance"
+                                      else os.getenv("ASTUDIO_API_KEY") or os.getenv("LLM_API_KEY")) or None
+        if not model:
+            raise LLMConfigurationError("模型未配置")
         try:
             timeout_seconds = float(os.getenv("LLM_TIMEOUT_SECONDS", "60"))
         except ValueError as exc:
@@ -148,6 +139,7 @@ class LLMClient:
     ) -> None:
         self.settings = settings or LLMSettings.from_env()
         self._transport = transport
+        self.photo_id = None
 
     @classmethod
     def from_env(
@@ -184,6 +176,7 @@ class LLMClient:
             payload["response_format"] = copy.deepcopy(response_format)
         if extra:
             payload.update(copy.deepcopy(extra))
+            payload["model"]=selected_model
 
         if self.settings.dev_fallback and not self.settings.api_key:
             return LLMResult(
@@ -227,6 +220,10 @@ class LLMClient:
             headers["X-App-URL"] = app_url
 
         url = f"{settings.base_url}/chat/completions"
+        before = None
+        reconcile = settings.provider=="tokendance" and self._transport is None
+        if reconcile and _env_bool("TOKENDANCE_BALANCE_CHECK",default=False):
+            before = await _balance(headers)
         async with httpx.AsyncClient(
             timeout=settings.timeout_seconds,
             transport=self._transport,
@@ -247,6 +244,8 @@ class LLMClient:
                 response.headers.get(TOKEN_DANCE_RECOVERY_HEADER),
                 body,
             )
+            if settings.provider!="tokendance":
+                recovery_action=None
             if recovery_action == "top_up_balance":
                 raise InsufficientBalanceError(
                     message,
@@ -272,6 +271,17 @@ class LLMClient:
             usage.get("completion_tokens", usage.get("output_tokens"))
         )
         amount, currency = _billing_receipt(body)
+        trace = body.get("trace_id") or response.headers.get("x-trace-id")
+        if reconcile and amount is None and trace:
+            amount,currency=await _usage(headers,trace)
+        delta=matched=None
+        if before is not None:
+            after=await _balance(headers)
+            if after is not None:
+                delta=before-after
+                # Account-wide changes can include concurrent charges. Never price from this alone.
+                if currency=="CNY":
+                    matched=Decimal(amount)*1000000==delta
         request_id = (
             str(body.get("id") or response.headers.get("x-request-id") or "").strip()
             or str(uuid.uuid4())
@@ -280,7 +290,7 @@ class LLMClient:
             from .storage.db import record_cost
 
             record_cost(
-                request_id=request_id,
+                request_id=request_id,photo_id=self.photo_id,trace_id=trace,delta=delta,matched=matched,
                 provider=settings.provider,
                 model=str(body.get("model") or payload["model"]),
                 input_tokens=input_tokens,
@@ -301,14 +311,14 @@ class LLMClient:
         except (KeyError, IndexError, TypeError) as exc:
             raise LLMRequestError(
                 "Model response did not contain choices[0].message.content.",
-                status_code=response.status_code,
+                status_code=502,
                 request_payload=payload,
                 response_body=body,
             ) from exc
         if not isinstance(content, str):
             raise LLMRequestError(
                 "Model response content is not text.",
-                status_code=response.status_code,
+                status_code=502,
                 request_payload=payload,
                 response_body=body,
             )
@@ -336,6 +346,9 @@ def build_tokenpay_authorization_url(
     challenge = _base64url(hashlib.sha256(verifier.encode("ascii")).digest())
     state = secrets.token_urlsafe(32)
     parsed_callback = urlsplit(callback_url)
+    if (not parsed_callback.hostname or parsed_callback.username is not None or parsed_callback.fragment
+        or not (parsed_callback.scheme=="https" or (parsed_callback.scheme=="http" and parsed_callback.hostname in {"127.0.0.1","localhost","::1"}))):
+        raise LLMConfigurationError("公网回调必须使用 HTTPS，且不能包含用户信息或片段。")
     callback_query = dict(_parse_query(parsed_callback.query))
     callback_query["state"] = state
     callback = parsed_callback._replace(
@@ -392,7 +405,7 @@ async def exchange_tokenpay_code(
             status_code=response.status_code,
             response_body=body,
         )
-    key = body.get("key") if isinstance(body, dict) else None
+    key = next((body[k].strip() for k in ("key","api_key","access_token") if isinstance(body.get(k),str) and body[k].strip()),None)
     if not isinstance(key, str) or not key.strip():
         raise LLMRequestError(
             "TokenDance key exchange response did not contain a key.",
@@ -459,12 +472,14 @@ def _classify_recovery_action(
     markers mean a balance top-up, and API-key auth/quota markers mean the key
     must be reauthorized (never routed into the balance flow).
     """
-    if header_action in {"top_up_balance", "reauthorize_api_key"}:
+    if header_action in {"top_up_balance", "reauthorize_api_key","api_key_quota"}:
         return header_action
+    if "api_key_quota" in str(body).lower():
+        return "api_key_quota"
+    if _is_reauthorization_error(status_code,body) or (status_code==402 and any(x in str(body).lower() for x in ("invalid api key","key expired","reauthorize_api_key","密钥过期","密钥失效"))):
+        return "reauthorize_api_key"
     if _is_balance_error(status_code, header_action, body):
         return "top_up_balance"
-    if _is_reauthorization_error(status_code, body):
-        return "reauthorize_api_key"
     return None
 
 
@@ -536,7 +551,7 @@ def _billing_receipt(body: dict[str, Any]) -> tuple[str | None, str | None]:
         body.get("cost"),
         body.get("charge"),
         body.get("total_cost"),
-        body.get("pricing"),
+        usage.get("pricing_receipt"),
         usage.get("billing"),
         usage.get("cost"),
         usage.get("charge"),
@@ -575,3 +590,26 @@ def _billing_receipt(body: dict[str, Any]) -> tuple[str | None, str | None]:
             continue
         return format(amount, "f"), currency_value.strip().upper()
     return None, None
+
+
+async def _portal(headers,path):
+    import logging
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            res=await client.get("https://tokendance.space/portal/api/v1/"+path,headers=headers)
+            res.raise_for_status()
+            return _response_json(res)
+    except httpx.HTTPError as exc:
+        logging.warning("TokenDance 对账失败 %s",type(exc).__name__)
+        return {}
+
+async def _balance(headers):
+    value=(await _portal(headers,"user/balance")).get("balance")
+    return _token_count(value.get("balance")) if isinstance(value,dict) else None
+
+async def _usage(headers,trace):
+    data=await _portal(headers,"usage?window=7d&limit=50")
+    for item in data.get("items",[]) or []:
+        if isinstance(item,dict) and item.get("trace_id")==trace and _token_count(item.get("cost")) is not None:
+            return format(Decimal(str(item["cost"]))/1000000,"f"),"CNY"
+    return None,None

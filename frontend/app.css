@@ -325,3 +325,27 @@ pre.mono { margin: 0; padding: 10px 12px; border-radius: var(--radius-btn); back
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .001ms !important; transition-duration: .001ms !important; }
 }
+
+#gate { width:min(360px,92vw); color:#eee; background:#101012; border:1px solid #39393c; border-radius:16px; padding:6px }
+#gate::backdrop { background:#070709ed; backdrop-filter:blur(12px) }
+#directorKey { background:#080809; border:1px solid #343437; border-radius:8px; padding:12px; font-size:16px }
+#gate a,#loginStatus { color:var(--accent-amber); font-size:12px }
+#runtime { line-height:2; white-space:pre-line }
+@media(max-width:720px){
+ body { overflow:auto }
+ .topbar { height:92px; flex-wrap:wrap; gap:6px 10px; padding:8px 12px }
+ .brand { flex:1; gap:6px }
+ .topbar-center { order:3; width:100%; flex-basis:100% }
+ .patch-form { flex:1 }
+ .workspace { display:flex; flex-direction:column; padding-top:92px; height:auto }
+ .sidebar { display:flex; order:1; max-height:220px }
+ .inspector { order:2; overflow:visible }
+ .main-heading { flex-wrap:wrap; padding:12px; gap:8px }
+ .queue-meta { display:none }
+ .photo-grid { grid-template-columns:repeat(2,minmax(0,1fr)); padding:0 12px 12px; max-height:44vh; min-height:100px }
+ .sidebar-footer { padding:8px 12px }
+ .dropzone { padding:10px }
+ .stage-row { margin-bottom:4px }
+ .sidebar .section-label { padding:8px 12px }
+ dialog { max-width:96vw }
+}

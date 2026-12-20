@@ -24,8 +24,12 @@ BLINK_THRESHOLD = 0.55
 # digital screenshot. Real camera photos carry sensor noise and scene detail
 # that push this metric well above this bound even in dark scenes.
 SCREENSHOT_MAX_NATURAL_VARIANCE = 900.0
-_FACE_LANDMARKER: Any | None = None
-_FACE_LANDMARKER_LOCK = threading.Lock()
+from concurrent.futures import ThreadPoolExecutor
+
+_FACE_WORKERS = max(1,min(8,int(os.getenv("FACE_WORKERS","3"))))
+_FACE_POOL = ThreadPoolExecutor(max_workers=_FACE_WORKERS,thread_name_prefix="face")
+_LOCAL = threading.local()
+FACE_STATUS = {"capacity":_FACE_WORKERS,"instances":0,"status":"cold"}
 
 
 def sha1_file(path: Path) -> str:
@@ -123,21 +127,13 @@ def image_metrics(path: Path) -> dict[str, Any]:
     gray = small.convert("L")
     stats = ImageStat.Stat(gray)
     histogram = gray.histogram()
-    pixels = gray.tobytes()
-    width, height = gray.size
-    total = total_sq = count = 0
-    if width >= 3 and height >= 3:
-        for y in range(1, height - 1):
-            row = y * width
-            for x in range(1, width - 1):
-                i = row + x
-                lap = 4 * pixels[i] - pixels[i - 1] - pixels[i + 1] - pixels[i - width] - pixels[i + width]
-                total += lap
-                total_sq += lap * lap
-                count += 1
-    mean_lap = total / count if count else 0.0
-    variance = max(0.0, total_sq / count - mean_lap * mean_lap) if count else 0.0
     import numpy as np
+    width,height=gray.size
+    pixels=np.asarray(gray,dtype=np.int16)
+    # Same four-neighbour stencil, excluding the one-pixel border.
+    lap=(4*pixels[1:-1,1:-1] - pixels[1:-1,:-2] - pixels[1:-1,2:]
+         -pixels[:-2,1:-1] - pixels[2:,1:-1])
+    variance=float(lap.var(dtype=np.float64)) if lap.size else 0.0
 
     screen_sample = image.copy()
     screen_sample.thumbnail((128, 128), Image.Resampling.LANCZOS)
@@ -193,25 +189,23 @@ def image_metrics(path: Path) -> dict[str, Any]:
 
 
 def _get_face_landmarker() -> Any:
-    global _FACE_LANDMARKER
-    if _FACE_LANDMARKER is not None:
-        return _FACE_LANDMARKER
+    if hasattr(_LOCAL,"model"):
+        return _LOCAL.model
     import mediapipe as mp
     from mediapipe.tasks import python
     from mediapipe.tasks.python import vision
-    with _FACE_LANDMARKER_LOCK:
-        if _FACE_LANDMARKER is None:
-            options = vision.FaceLandmarkerOptions(
-                base_options=python.BaseOptions(model_asset_path=str(MODEL_PATH)),
-                running_mode=vision.RunningMode.IMAGE,
-                num_faces=12,
-                output_face_blendshapes=True,
-                output_facial_transformation_matrixes=False,
-                min_face_detection_confidence=0.30,
-                min_face_presence_confidence=0.30,
-            )
-            _FACE_LANDMARKER = vision.FaceLandmarker.create_from_options(options)
-    return _FACE_LANDMARKER
+    options = vision.FaceLandmarkerOptions(
+        base_options=python.BaseOptions(model_asset_path=str(MODEL_PATH)),
+        running_mode=vision.RunningMode.IMAGE,
+        num_faces=12,
+        output_face_blendshapes=True,
+        output_facial_transformation_matrixes=False,
+        min_face_detection_confidence=0.30,
+        min_face_presence_confidence=0.30,
+    )
+    _LOCAL.model = vision.FaceLandmarker.create_from_options(options)
+    FACE_STATUS["instances"] += 1
+    return _LOCAL.model
 
 
 def _overlapping_tiles(
@@ -333,14 +327,22 @@ def _merge_face_candidates(
 
 
 def warm_face_landmarker() -> str:
+    barrier = threading.Barrier(_FACE_WORKERS)
+    def warm():
+        barrier.wait(timeout=30)
+        return _warm_one()
+    results = list(_FACE_POOL.map(lambda _: warm(), range(_FACE_WORKERS)))
+    FACE_STATUS["status"] = next((r for r in results if r!="available"),"available")
+    return FACE_STATUS["status"]
+
+def _warm_one() -> str:
     if not MODEL_PATH.is_file():
         return "model_missing"
     try:
         import mediapipe as mp
         import numpy as np
         landmarker = _get_face_landmarker()
-        with _FACE_LANDMARKER_LOCK:
-            landmarker.detect(
+        landmarker.detect(
                 mp.Image(
                     image_format=mp.ImageFormat.SRGB,
                     data=np.zeros((8, 8, 3), dtype=np.uint8),
@@ -352,6 +354,9 @@ def warm_face_landmarker() -> str:
 
 
 def _face_result(path: Path) -> dict[str, Any]:
+    return _FACE_POOL.submit(_detect_faces,path).result()
+
+def _detect_faces(path: Path) -> dict[str, Any]:
     if not MODEL_PATH.is_file():
         return {"status": "model_missing", "faces": [], "closed_eye_boxes": []}
     try:
@@ -402,8 +407,7 @@ def _face_result(path: Path) -> dict[str, Any]:
                 image_format=mp.ImageFormat.SRGB,
                 data=np.asarray(detect_image),
             )
-            with _FACE_LANDMARKER_LOCK:
-                result = landmarker.detect(mp_image)
+            result = landmarker.detect(mp_image)
             found = 0
             for index, landmarks in enumerate(result.face_landmarks or []):
                 points = [
@@ -497,8 +501,9 @@ def _face_result(path: Path) -> dict[str, Any]:
                 kept = _merge_face_candidates(
                     candidates, work, (original_width, original_height)
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                import logging
+                logging.warning('人脸候选区域补检失败 %s',type(exc).__name__)
 
         faces = []
         closed = []
@@ -535,8 +540,9 @@ def _dhash(path: Path) -> int:
 
 
 def fast_analyze(path: Path, *, include_faces: bool = True) -> dict[str, Any]:
+    detection = _FACE_POOL.submit(_detect_faces,path) if include_faces else None
     metrics = image_metrics(path)
-    faces = _face_result(path) if include_faces else {
+    faces = detection.result() if detection else {
         "status": "pending",
         "faces": [],
         "closed_eye_boxes": [],
@@ -580,6 +586,11 @@ def fast_analyze(path: Path, *, include_faces: bool = True) -> dict[str, Any]:
         "duplicate_hint": duplicate_hint,
         "scoring": "local_pixel_rules",
     }
+
+
+def submit_blinks(path: Path):
+    # Keep detailed tiled scans off the default executor used by uploads.
+    return _FACE_POOL.submit(_detect_faces,path)
 
 
 def detect_blinks(path: Path) -> dict[str, Any]:

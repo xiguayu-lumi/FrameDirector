@@ -18,8 +18,8 @@
   const STATE_LABEL = {
     RECEIVED: '已接收', STABLE: '已稳定', NORMALIZED: '已归一化', FAST_SCORED: '快评分完成',
     GROUPED: '已分组', VLM_SCORED: '模型已判读', KEEP: '精选', RESCUE: '待救片',
-    REJECT: '已淘汰', UNKNOWN: '待判', RESCUED: '已救片', CRITIC_PASS: 'Critic 通过',
-    CRITIC_FAIL: 'Critic 回滚', PENDING_REVIEW: '待审批', APPROVED: '已通过',
+    REJECT: '已淘汰', UNKNOWN: '待判', RESCUED: '已救片', CRITIC_PASS: '复评 通过',
+    CRITIC_FAIL: '复评 回滚', PENDING_REVIEW: '待审批', APPROVED: '已通过',
     PUBLISHED: '已发布', FAILED: '处理失败',
   };
   const REASON_LABEL = {
@@ -30,7 +30,7 @@
     blink_detector_available: '闭眼检测可用', blink_detector_unavailable: '闭眼检测不可用',
     blink_detector_pending: '闭眼检测中', blink_detector_skipped: '闭眼检测已跳过',
     blink_detector_failed: '闭眼检测失败', blink_detector_not_configured: ' 闭眼检测未配置',
-    rescue_critic_failed: '救片 Critic 未通过', output_conflict: '输出路径冲突',
+    rescue_critic_failed: '救片 复评 未通过', output_conflict: '输出路径冲突',
     quality_gate_rejected: '质量门未通过', state_conflict: '状态已变更', photo_not_found: '照片不存在',
     plan_conflicts: '议程存在冲突', session_not_initialized: '活动尚未初始化',
     duration_required: '缺少顺延分钟数', change_not_understood: '未理解该指令',
@@ -57,7 +57,7 @@
   };
   const EVENT_LABEL = {
     'photo.state_changed': '状态变更', 'photo.fast_scored': '本地快评分', 'photo.vlm_scored': '模型判读',
-    'photo.blink_alert': '闭眼预警', 'photo.blink_alert_failed': '闭眼检测失败',
+    'photo.blink_checked':'闭眼复核完成','photo.blink_alert': '闭眼预警', 'photo.blink_alert_failed': '闭眼检测失败',
     'photo.memory_updated': '记忆已更新', 'session.stage_corrected': '阶段自动纠偏',
     'session.gap_alert': '必拍缺口', 'cost.updated': '费用更新', 'photo.failed': '处理失败',
     'photo.duplicate_ignored': '重复上传已忽略', 'photo.rescue_preview_ready': '救片预览已就绪',
@@ -77,6 +77,7 @@
     const lower = text.toLowerCase();
     if (lower.startsWith('not_configured') || lower.startsWith('not configured')) return '模型未配置';
     if (lower.startsWith('failed:')) return `模型调用失败（${humanize(text.slice(7))}）`;
+    if (/^(gateway|request_failed|request_or_validation_failed)/.test(lower)) return '模型判读失败，已使用本地结果';
     if (lower.startsWith('complete')) return '已完成';
     if (CLASS_LABEL[text]) return CLASS_LABEL[text];
     if (STATE_LABEL[text]) return STATE_LABEL[text];
@@ -167,27 +168,13 @@
     } catch (error) {
       throw new ApiError('network_error', '无法连接本地导播服务，请确认后端已启动。', 0, null, error);
     }
-    if (response.status === 402) {
-      const payload = await safeJson(response);
-      const detail = (payload && payload.error) || {};
-      state.pendingRetry = {
-        requestId: detail.request_id || null,
-        message: detail.message || '模型请求因余额不足未完成。',
-        retryUrl: detail.retry_url || (detail.request_id ? `/api/llm/retry/${encodeURIComponent(detail.request_id)}` : null),
-      };
-      openDialog('topupDialog');
-      renderTopup();
-      throw new ApiError('insufficient_balance', detail.message || '余额不足', 402, detail);
-    }
-    if (response.status === 401) {
-      const payload = await safeJson(response);
-      const detail = (payload && payload.error) || {};
-      if (detail.recovery_action === 'reauthorize_api_key') {
-        state.pendingReauth = { requestId: detail.request_id || null };
-        openDialog('reauthDialog');
+    if ([401,402,429].includes(response.status)) {
+      const detail = (await safeJson(response.clone()))?.error;
+      if (detail?.code === 'director_locked') location.reload();
+      if (detail?.recovery_action) {
+        showRecovery(detail);
+        throw new ApiError(detail.code, '等待恢复模型调用', response.status, detail);
       }
-      const code = detail.code || detail.recovery_action || 'unauthorized';
-      throw new ApiError(code, detail.message || '需要重新授权。', 401, detail);
     }
     if (!response.ok) {
       const payload = await safeJson(response);
@@ -341,13 +328,14 @@
   function renderCosts() {
     const data = state.costs;
     if (!data) return;
-    const priced = data.pricing_status === 'priced' && data.total_cost !== null && data.total_cost !== undefined;
+    const priced = ['partial','priced'].includes(data.pricing_status) && data.total_cost !== null && data.total_cost !== undefined;
     const capsule = $('costCapsule');
     capsule.classList.toggle('priced', priced);
-    const per = priced && data.priced_calls > 0 ? Number(data.total_cost) / data.priced_calls : null;
+    const photos=(data.per_photo || []).filter(x=>x.cost!=null && x.currency===data.currency);
+    const per = priced && photos.length ? photos.reduce((sum,x)=>sum+Number(x.cost),0)/photos.length : null;
     if (priced) {
-      $('costValue').textContent = money(data.total_cost, data.currency);
-      $('costDetail').textContent = `${data.priced_calls} 张已计费${per !== null ? ` · 均价 ${money(per, data.currency)}/张` : ''}`;
+      $('costValue').textContent = (data.pricing_status==='partial'?'部分 ':'')+money(data.total_cost, data.currency);
+      $('costDetail').textContent = `${data.priced_calls} 次已计费${per !== null ? ` · 均价 ${money(per, data.currency)}/张` : ''}`;
     } else {
       $('costValue').textContent = '未定价';
       $('costDetail').textContent = `${data.calls || 0} 次调用 · 未取得计费凭证`;
@@ -355,12 +343,12 @@
     const metrics = $('costMetrics');
     if (metrics) {
       metrics.innerHTML = [
-        ['本场实扣', priced ? money(data.total_cost, data.currency) : '未定价', priced],
-        ['已计费张数', String(data.priced_calls ?? 0), false],
+        [data.pricing_status==='partial'?'已核实部分':'本场实扣', priced ? money(data.total_cost, data.currency) : '未定价', priced],
+        ['已计费调用', String(data.priced_calls ?? 0), false],
         ['单张均价', per !== null ? money(per, data.currency) : '—', priced],
         ['模型调用', String(data.calls ?? 0), false],
-        ['输入 Tokens', data.input_tokens === null ? '—' : String(data.input_tokens), false],
-        ['输出 Tokens', data.output_tokens === null ? '—' : String(data.output_tokens), false],
+        ['输入词元', data.input_tokens === null ? '—' : String(data.input_tokens), false],
+        ['输出词元', data.output_tokens === null ? '—' : String(data.output_tokens), false],
       ].map(([k, v, amber]) => `<div class="metric"><div class="k">${escapeHtml(k)}</div><div class="v ${amber ? 'amber' : ''}">${escapeHtml(v)}</div></div>`).join('');
     }
   }
@@ -646,7 +634,7 @@
       $('prescription').innerHTML = [
         ['L 通道提亮', 'CLAHE 局部对比 · 保留肤色'],
         ['白平衡', wbSkipped ? '舞台光跳过白平衡' : '轻微中性校正'],
-        ['Critic 复评', criticPassed ? '通过 · 可进入审批' : '回滚 · 已判定不可救'],
+        ['复评 复评', criticPassed ? '通过 · 可进入审批' : '回滚 · 已判定不可救'],
       ].map(([k, v]) => `<div class="row"><b>${escapeHtml(k)}</b><span class="mono">${escapeHtml(v)}</span></div>`).join('');
     }
 
@@ -659,9 +647,9 @@
       const summary = body ? String(body).replace(/^(approve|reject):\s*/i, (m) => (m.toLowerCase().startsWith('approve') ? '通过 · ' : '驳回 · ')) : '（无摘要）';
       const ruleIdShort = shortId(rule.rule_id);
       return `<div class="memory-card ${isWrite ? 'write' : ''}">
-        <div class="head"><span>规则 ${escapeHtml(ruleIdShort)} · v${escapeHtml(rule.revision ?? 1)}</span><span class="trace-badge ${isWrite ? 'write' : 'read'}">${isWrite ? '写回' : '读取'}</span></div>
+        <div class="head"><span>规则 ${escapeHtml(ruleIdShort)} · v${escapeHtml(rule.revision ?? 1)}</span><span class="trace-badge ${isWrite ? 'write' : 'read'}">${isWrite ? '写回' : rule.trace === 'applied' ? '判读已采用' : '仅读取'}</span></div>
         <p>${escapeHtml(summary)}</p>
-        <div class="kv"><span>${isWrite ? '由本次审批生成' : '模型判读时读取'}</span><b>${isWrite ? '已同步 /init 镜像' : '来自长期记忆'}</b></div>
+        <div class="kv"><span>${isWrite ? '由本次审批生成' : '模型判读时读取'}</span><b>${isWrite ? '已同步记忆' : '来自长期记忆'}</b></div>
       </div>`;
     }).join('');
 
@@ -722,7 +710,7 @@
       state.selectedId = null;
       state.selectedDetail = null;
       exitAnimation(photo.id, 'right');
-      toast('已发布到 /live，并已写入 /init 长期记忆', 'ok');
+      toast('已发布到 /live，并已写入 长期记忆', 'ok');
       if (publish && publish.state === 'PUBLISHED') loadCosts();
       renderInspector();
       updateQueueMeta();
@@ -751,7 +739,7 @@
       state.selectedId = null;
       state.selectedDetail = null;
       exitAnimation(photo.id, 'left');
-      toast(`已驳回 · 已写入 /init 长期记忆（规则 ${shortId(result.memory_updates && result.memory_updates[0] ? result.memory_updates[0].rule_id : '')}）`, 'mem');
+      toast(`已驳回 · 已写入 长期记忆（规则 ${shortId(result.memory_updates && result.memory_updates[0] ? result.memory_updates[0].rule_id : '')}）`, 'mem');
       state.rejectReason = null;
       document.querySelectorAll('.chip.active').forEach((node) => node.classList.remove('active'));
       $('customReason').value = '';
@@ -779,14 +767,14 @@
   function connectStream() {
     if (state.sse) { state.sse.close(); state.sse = null; }
     const url = state.lastEventId ? `/api/events/stream?after_id=${state.lastEventId}` : '/api/events/stream';
-    const source = new EventSource(url);
+    const source = new EventSource(url + (url.includes('?') ? '&' : '?') + 'director=1');
     state.sse = source;
     source.onopen = () => setLiveStatus('online', '实时');
     source.onerror = () => {
       if (source.readyState === EventSource.CLOSED) setLiveStatus('error', '已断开');
       else if (source.readyState === EventSource.CONNECTING) setLiveStatus('error', '重连中');
     };
-    const names = ['photo.state_changed', 'photo.fast_scored', 'photo.vlm_scored', 'photo.blink_alert', 'photo.memory_updated', 'session.stage_corrected', 'session.gap_alert', 'cost.updated', 'photo.failed', 'photo.duplicate_ignored', 'photo.rescue_preview_ready'];
+    const names = ['photo.state_changed', 'photo.fast_scored', 'photo.vlm_scored', 'photo.blink_checked', 'photo.blink_alert', 'photo.memory_updated', 'session.stage_corrected', 'session.gap_alert', 'cost.updated', 'photo.failed', 'photo.duplicate_ignored', 'photo.rescue_preview_ready'];
     for (const name of names) {
       source.addEventListener(name, (event) => {
         try {
@@ -822,13 +810,13 @@
       scheduleRefresh();
       return;
     }
-    if (name === 'photo.vlm_scored' || name === 'photo.fast_scored') {
+    if (name === 'photo.vlm_scored' || name === 'photo.fast_scored' || name === 'photo.blink_checked') {
       if (state.selectedId === data.photo_id) loadDetail(data.photo_id).catch(() => {});
       scheduleRefresh();
       return;
     }
     if (name === 'photo.memory_updated') {
-      if (state.selectedId === data.photo_id) { loadDetail(data.photo_id).catch(() => {}); toast('记忆已写回 /init 长期记忆', 'ok'); }
+      if (state.selectedId === data.photo_id) { loadDetail(data.photo_id).catch(() => {}); toast('记忆已写回 长期记忆', 'ok'); }
       return;
     }
     if (name === 'session.stage_corrected') {
@@ -857,6 +845,7 @@
   /* ------------------------------------------------------------------ */
   function showBlinkAlert(data) {
     if (!data || !data.photo_id) return;
+    if(data.detected_at && Date.now()-Date.parse(data.detected_at)>10000) return;
     const key = String(data.event_id || data.photo_id);
     if (state.seenAlerts.has(key)) return;
     state.seenAlerts.add(key);
@@ -936,8 +925,7 @@
       if (range) stage.end = pad(range[3], range[4]);
       stages.push(stage);
     }
-    const eventName = (String(text || '').split(/\r?\n/)[0] || '').replace(/^#+\s*/, '').replace(/议程|流程|安排$/, '').trim();
-    return { event_name: eventName && !/\d{1,2}:\d{2}/.test(eventName) ? eventName.slice(0, 40) : '未命名活动', stages };
+    return { source_text: text, stages };
   }
 
   async function runPatrolAudit() {
@@ -1002,7 +990,7 @@
     if (!state.patrolAgenda) return;
     const agenda = { ...state.patrolAgenda, operator_resolved_conflicts: [...state.patrolResolved] };
     try {
-      const result = await api('/api/session/initialize', { method: 'POST', body: { event_name: state.patrolAgenda.event_name || '未命名活动', agenda } }).then((r) => r.json());
+      const result = await api('/api/session/initialize', { method: 'POST', body: { event_name: state.patrolAgenda.event_name || null, agenda } }).then((r) => r.json());
       toast(`活动「${result.session ? result.session.event_name : agenda.event_name}」已锁定，共 ${(result.stages || []).length} 个阶段`, 'ok');
       closeDialog('patrolDialog');
       await refreshAll();
@@ -1022,6 +1010,7 @@
       toast('议程已重排，变更如下', 'ok');
       await refreshAll();
     } catch (error) {
+      if (state.pendingRetry) return;
       renderPatchError(error);
       openDialog('patchDialog');
     } finally {
@@ -1075,7 +1064,7 @@
       const box = $('wrapResult');
       box.hidden = false;
       box.textContent = result.markdown || '';
-      toast(`复盘已生成${result.memory_written ? `，${result.memory_written} 条经验已写入 /init` : '（未写入记忆）'}`, 'ok', 4200);
+      toast(`复盘已生成${result.memory_written ? `，${result.memory_written} 条经验已写入长期记忆` : '（未写入记忆）'}`, 'ok', 4200);
     } catch (error) {
       toast(errorText(error), 'error', 4200);
     } finally {
@@ -1086,21 +1075,43 @@
   async function loadTokenStatus() {
     try {
       const status = await api('/api/tokenpay/status').then((r) => r.json());
-      $('tokenStatus').innerHTML = `<div class="kv"><span>连接状态</span><span>${status.connected ? '已连接' : '未连接'}</span></div><div class="kv"><span>凭证存储</span><span>${status.storage === 'sqlite-wal' ? '本地加密存储' : '环境变量'}</span></div>`;
+      const binding = {bound:'已绑定',missing:'未配置',configured:'已配置，待平台核验',mismatch:'归因地址已变更，需重新授权'};
+      $('tokenStatus').textContent = 'TokenPay ' + (status.connected ? '已连接' : '未连接') + ' · 归因' + binding[status.binding] + ' ' + status.app_url;
+      const h = await api('/api/health').then(r=>r.json());
+      $('runtime').textContent = '本地数据库 · 并发读写模式\n已处理 ' + h.processed + ' 张　平均快车道 ' + (h.avg_fast_ms == null ? '暂无样本' : h.avg_fast_ms+' 毫秒') + '\n平均闭眼复核完成时间 ' + (h.avg_blink_ms==null?'暂无样本':h.avg_blink_ms+' 毫秒') + '\n人脸检测 ' + (h.mediapipe.status==='available'?'就绪':'不可用') + '　实例 ' + h.mediapipe.instances + '/' + h.mediapipe.capacity + '\n视觉模型 ' + (h.vlm==='configured'?'已配置，调用结果以审片记录为准':'未配置');
+
     } catch (error) {
       $('tokenStatus').textContent = errorText(error);
     }
   }
 
   async function startOauth() {
+    const popup=window.open('about:blank','_blank');
+    if(!popup){toast('请允许授权弹窗后重试','warn');return;}
+    popup.opener=null;
     try {
+      const previous = await api('/api/tokenpay/status').then(r=>r.json());
       const result = await api('/api/tokenpay/oauth/start', { method: 'POST', body: { key_name: 'framedirector' } }).then((r) => r.json());
       if (result.authorization_url) {
-        toast('已打开授权页面，完成后回到此处点击「读取余额」', 'ok', 5000);
-        window.open(result.authorization_url, '_blank', 'noopener');
-        setTimeout(loadTokenStatus, 2500);
+        toast('完成授权后将自动刷新绑定状态', 'ok', 5000);
+        popup.location.replace(result.authorization_url);
+        clearInterval(state.oauthTimer);
+        const until = Date.now()+600000;
+        state.oauthTimer=setInterval(async()=>{
+          if(Date.now()>until) return clearInterval(state.oauthTimer);
+          try {
+            const current=await api('/api/tokenpay/status').then(r=>r.json());
+            if(current.connected && current.revision && current.revision!==previous.revision){
+              clearInterval(state.oauthTimer);
+              await loadTokenStatus();
+              toast('已连接，归因已绑定 '+current.app_url,'ok');
+              if(state.pendingRetry) await retryOriginal();
+            }
+          } catch(e){ toast(errorText(e),'error'); clearInterval(state.oauthTimer); }
+        },3000);
       }
     } catch (error) {
+      popup.close();
       toast(errorText(error), 'error', 4200);
     }
   }
@@ -1111,7 +1122,8 @@
     box.textContent = '正在读取余额…';
     try {
       const balance = await api('/api/tokenpay/balance').then((r) => r.json());
-      box.textContent = JSON.stringify(balance, null, 2);
+      box.textContent = '可用余额 '+balanceMoney(balance);
+      if($('topupDialog').open) $('topupHint').textContent=box.textContent;
       toast('余额已刷新', 'ok');
     } catch (error) {
       box.textContent = errorText(error);
@@ -1120,6 +1132,37 @@
   }
 
   /* 充值与重试 */
+  function balanceMoney(data) {
+    const n=data?.balance?.balance;
+    if(!Number.isSafeInteger(n)) throw new Error('余额格式无法识别');
+    return '¥'+(n/1000000).toFixed(6);
+  }
+  function showRecovery(detail) {
+    clearInterval(state.balanceTimer);
+    const info=state.pendingRetry={action:detail.recovery_action,requestId:detail.request_id,retryUrl:'/api/llm/retry/'+encodeURIComponent(detail.request_id)};
+    if(detail.recovery_action!=='top_up_balance'){
+      closeDialog('topupDialog');
+      $('quotaRetryBtn').hidden=detail.recovery_action!=='api_key_quota';
+      $('reauthDialog').querySelector('h2').textContent=detail.recovery_action==='api_key_quota'?'周期额度用完，可等待重置或重新授权':'密钥需要重新授权';
+      openDialog('reauthDialog');
+      return;
+    }
+    openDialog('topupDialog');
+    renderTopup();
+    let baseline;
+    const poll=async()=>{
+      if(state.pendingRetry!==info || !$('topupDialog').open) return clearInterval(state.balanceTimer);
+      try {
+        const b=await api('/api/tokenpay/balance').then(r=>r.json());
+        $('topupHint').textContent='可用余额 '+balanceMoney(b)+'，检测到充值后自动重试';
+        const n=b.balance.balance;
+        if(baseline!==undefined && n>baseline && state.pendingRetry===info) await retryOriginal();
+        baseline=n;
+      } catch(e){ $('topupHint').textContent=errorText(e); }
+    };
+    poll();
+    state.balanceTimer=setInterval(poll,6000);
+  }
   function renderTopup() {
     const info = state.pendingRetry || {};
     $('topupDetail').textContent = info.requestId ? `原请求 ID ${shortId(info.requestId)} 已保存，可直接重试。` : '原请求未带 ID，请回到原操作重试。';
@@ -1129,6 +1172,9 @@
   async function retryOriginal() {
     const info = state.pendingRetry;
     if (!info || !info.retryUrl) { toast('没有可重试的请求', 'warn'); return; }
+    if(info.busy) return;
+    info.busy=true;
+    clearInterval(state.balanceTimer);
     $('topupRetryBtn').disabled = true;
     $('topupHint').textContent = '正在重试原请求…';
     try {
@@ -1136,13 +1182,20 @@
       const body = await safeJson(response);
       closeDialog('topupDialog');
       state.pendingRetry = null;
+      closeDialog('tokenDialog');
       toast('原请求重试成功', 'ok');
-      if (body && typeof body === 'object') {
+      await loadCosts();
+      if(body?.diff){renderPatchDiff(body.diff);openDialog('patchDialog');await refreshAll();}
+      else if(body?.conflicts){state.patrolCards=body.conflicts;renderPatrolResult(body);$('patrolLockBtn').disabled=!body.valid;}
+      else if(body?.resumed){scheduleRefresh();}
+      else if (body && typeof body === 'object') {
         const box = $('balanceResult');
         box.hidden = false;
         box.textContent = JSON.stringify(body, null, 2);
       }
     } catch (error) {
+      info.busy=false;
+      if([404,409].includes(error.status)) state.pendingRetry=null;
       if (error.code === 'insufficient_balance') { $('topupHint').textContent = '余额仍不足，请充值后再试。'; $('topupRetryBtn').disabled = false; }
       else if (error.code === 'reauthorize_api_key') { closeDialog('topupDialog'); }
       else { $('topupHint').textContent = errorText(error); $('topupRetryBtn').disabled = false; }
@@ -1210,12 +1263,17 @@
     $('costExportBtn').addEventListener('click', exportXmp);
     $('wrapBtn').addEventListener('click', () => openDialog('costDialog'));
     $('wrapRunBtn').addEventListener('click', runWrapUp);
-    $('tokenBtn').addEventListener('click', () => { openDialog('tokenDialog'); loadTokenStatus(); });
+    $('tokenBtn').addEventListener('click', () => {
+      if(state.pendingRetry && !state.pendingRetry.busy){
+        showRecovery({request_id:state.pendingRetry.requestId,recovery_action:state.pendingRetry.action});
+      } else {openDialog('tokenDialog');loadTokenStatus();}
+    });
     $('oauthBtn').addEventListener('click', startOauth);
     $('balanceBtn').addEventListener('click', readBalance);
     $('topupBalanceBtn').addEventListener('click', readBalance);
     $('topupRetryBtn').addEventListener('click', retryOriginal);
     $('reauthGoBtn').addEventListener('click', () => { closeDialog('reauthDialog'); openDialog('tokenDialog'); loadTokenStatus(); });
+    $('quotaRetryBtn').addEventListener('click',()=>{closeDialog('reauthDialog'); retryOriginal();});
     $('reauthLaterBtn').addEventListener('click', () => closeDialog('reauthDialog'));
 
     $('stages').addEventListener('click', (event) => {
@@ -1270,6 +1328,29 @@
   }
 
   async function init() {
+    const access=await fetch('/api/access').then(r=>r.json());
+    if(!access.authorized){
+      $('gate').addEventListener('cancel',e=>e.preventDefault());
+      $('gate').showModal();
+      $('loginForm').onsubmit=async e=>{
+        e.preventDefault();
+        try {
+          const res=await fetch('/api/access',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:$('directorKey').value})});
+          $('directorKey').value='';
+          if(res.ok) location.reload();
+          else $('loginStatus').textContent=res.status===429?'尝试过多，请稍后重试':'口令错误';
+        }catch(e){$('loginStatus').textContent='连接失败，请重试';}
+      };
+      return;
+    }
+    setInterval(async()=>{
+      if($('tokenDialog').open) await loadTokenStatus();
+      if(state.pendingRetry) return;
+      try{
+        const pending=await api('/api/llm/pending').then(r=>r.json());
+        if(pending.length && !state.pendingRetry)showRecovery(pending[0]);
+      }catch(error){setLiveStatus('error','连接异常');}
+    },5000);
     bindEvents();
     connectStream();
     try {

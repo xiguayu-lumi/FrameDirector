@@ -9,3 +9,5 @@ numpy>=1.26,<3
 opencv-python-headless>=4.9,<5
 mediapipe>=1.4,<2
 watchfiles>=0.21,<2
+cryptography>=44,<52
+qrcode>=8,<9

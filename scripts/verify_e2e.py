@@ -115,6 +115,9 @@ def main() -> int:
     failures = 0
     with tempfile.TemporaryDirectory(prefix="framedirector-v2-e2e-") as temp_dir:
         temp = Path(temp_dir)
+        os.environ["DIRECTOR_ACCESS_KEY"]=""
+        os.environ["PUBLIC_BASE_URL"]=""
+        os.environ["FRAMEDIRECTOR_MEMORY_PATH"]=""
         os.environ["FRAMEDIRECTOR_DB"] = str(temp / "e2e.sqlite3")
         os.environ["FRAMEDIRECTOR_WORK_DIR"] = str(temp / "work")
         os.environ["FRAMEDIRECTOR_INCOMING_DIR"] = str(temp / "incoming")
@@ -337,6 +340,7 @@ def main() -> int:
                 digest = hashlib.sha1(path.read_bytes()).hexdigest()
                 return record_received(digest, str(path))
 
+            started40=time.monotonic()
             with concurrent.futures.ThreadPoolExecutor(max_workers=scenario["workers"]) as pool:
                 futures = [
                     pool.submit(ingest, path)
@@ -351,7 +355,7 @@ def main() -> int:
                     f"newly_created={newly_created}"
                 )
             record("concurrent_ingest_40", "PASS",
-                   "40 distinct JPEG variants ingested concurrently; 40 unique hashes and rows")
+                   f"40 distinct JPEG variants ingested concurrently; 40 unique hashes and rows in {time.monotonic()-started40:.3f}s")
 
             lifecycle_id, _ = record_received(
                 hashlib.sha1(b"state-machine-e2e").hexdigest(), "e2e://state-machine"
@@ -422,9 +426,13 @@ def main() -> int:
                     datetime.fromisoformat(fast_event["created_at"])
                     - upload_started
                 ).total_seconds()
-                assert fast_elapsed <= 2.0, f"FAST_SCORED took {fast_elapsed:.3f}s"
+                checked=next(x for x in upload_events if x["event_type"]=="photo.blink_checked")
+                assert int(fast_event["id"])<int(checked["id"])<int(vlm_event["id"])
+                blink_elapsed=(datetime.fromisoformat(checked["created_at"])-upload_started).total_seconds()
+                assert blink_elapsed<10
+                assert fast_elapsed < 1.5, f"FAST_SCORED took {fast_elapsed:.3f}s"
                 record("fast_vlm_lanes", "PASS",
-                       f"FAST_SCORED persisted and emitted before VLM_SCORED in {fast_elapsed:.3f}s")
+                       f"FAST_SCORED persisted and emitted before VLM_SCORED in {fast_elapsed:.3f}s, blink completion {blink_elapsed:.3f}s")
 
                 uploaded_detail = client.get(f"/api/photos/{uploaded['photo_id']}")
                 assert uploaded_detail.status_code == 200, uploaded_detail.text
@@ -622,6 +630,8 @@ def main() -> int:
                     "per-card operator resolutions are explicit and unresolved blockers still prevent locking",
                 )
 
+                assert client.post("/api/plan/patch",json={"change":"拖堂 20 分钟","base_agenda":agenda}).status_code==409
+                assert client.post("/api/session/initialize",json={"event_name":"Reviewed","agenda":agenda}).status_code==200
                 patched = client.post(
                     "/api/plan/patch",
                     json={
@@ -640,7 +650,7 @@ def main() -> int:
                 assert patch_body["event_id"]
                 invalid_patch = client.post(
                     "/api/plan/patch",
-                    json={"change": "把摄影师调去拍晚宴", "base_agenda": agenda},
+                    json={"change": "把摄影师调去拍晚宴", "base_agenda": after},
                 )
                 assert invalid_patch.status_code == 422
                 assert (
@@ -744,7 +754,7 @@ def main() -> int:
                 assert isinstance(gallery_data["event_date"], (str, type(None)))
                 assert gallery_data["stages"] and gallery_data["by_stage"]
                 public_fields = {
-                    "photo_id", "stage_id", "stage_name", "image_url", "width",
+                    "photo_id", "stage_id", "stage_name", "image_url", "thumbnail_url", "width",
                     "height", "captured_at", "published_at", "caption",
                 }
                 photo_item = next(
@@ -957,8 +967,65 @@ def main() -> int:
                     "PASS",
                     "publish guard rejects OFF_TOPIC/REJECT; XMP exports Lightroom label; priced, unpriced, and retry usage persisted to cost_records",
                 )
+                import secrets
+                key=secrets.token_urlsafe(24)
+                os.environ["DIRECTOR_ACCESS_KEY"]=key
+                try:
+                    assert client.post("/api/photos/upload").status_code==401
+                    for url in ["/api/session","/api/tokenpay/status","/api/events/stream?director=1",detail_image_url]:
+                        assert client.get(url).status_code==401,url
+                    assert client.get("/api/session",headers={"X-Director-Key":key}).status_code==200
+                    for url in ["/live","/live/kiosk","/api/live"]:
+                        assert client.get(url).status_code==200
+                    with client.stream("GET","/api/events/stream") as stream:
+                        frame=[]
+                        for line in stream.iter_lines():
+                            if not line: break
+                            frame.append(line)
+                        data=json.loads(frame[-1].removeprefix("data: "))
+                        assert set(data)=={"event_id","photo_id","to_state"} and data["to_state"]=="PUBLISHED"
+                    thumb=client.get(photo_item["thumbnail_url"])
+                    assert thumb.status_code==200 and "immutable" in thumb.headers["cache-control"]
+                    assert client.get(photo_item["thumbnail_url"],headers={"If-None-Match":thumb.headers["etag"]}).status_code==304
+                    import io
+                    from PIL import Image as PillowImage
+                    with PillowImage.open(io.BytesIO(thumb.content)) as im:
+                        assert im.format=="WEBP" and im.width<=480
+                        record("public_cache","PASS",f"WebP {im.size}, {len(thumb.content)} bytes, immutable + ETag 304")
+                    login=client.post("/api/access",json={"key":key})
+                    assert "httponly" in login.headers["set-cookie"].lower()
+                    assert client.get("/api/session").status_code==200
+                    record("director_auth","PASS","401 private; header/cookie accepted; anonymous live + publication-only SSE")
+                    title=client.get("/api/session").json()["event_name"]
+                    res=client.post("/api/session/initialize",json={"agenda":{"source_text":"# 摄影师：两名\n器材：双机\n场地：大厅\n备注：禁闪","stages":agenda["stages"]}})
+                    assert res.json()["session"]["event_name"]==title and title
+                    record("title_preservation","PASS","notes did not replace locked event name")
+                    start=time.monotonic()
+                    def send_variant(index):
+                        with PillowImage.open(upload_source) as image:
+                            image=image.convert("RGB").resize((640,400))
+                            image.paste((index*10,90,50),(0,0,50,50))
+                            buf=io.BytesIO()
+                            image.save(buf,"JPEG")
+                        r=client.post("/api/photos/upload",files={"file":("burst.jpg",buf.getvalue(),"image/jpeg")})
+                        assert r.status_code==202 and not r.json()["duplicate"],r.text
+                        return r.json()["photo_id"]
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=20) as pool:
+                        batch=list(pool.map(send_variant,range(20)))
+                    accepted=time.monotonic()-start
+                    assert len(set(batch))==20
+                    while time.monotonic()-start<90:
+                        with database() as db:
+                            states=db.execute("SELECT state,vlm_result_json FROM photos WHERE id IN ("+",".join("?"*20)+")",batch).fetchall()
+                        assert all(x["state"]!="FAILED" for x in states)
+                        if len(states)==20 and all(x["vlm_result_json"] for x in states):break
+                        time.sleep(.1)
+                    else: raise AssertionError("batch timeout")
+                    record("parallel_upload_20","PASS",f"20 HTTP uploads accepted {accepted:.3f}s, processed {time.monotonic()-start:.3f}s, no SQLite errors")
+                finally:
+                    os.environ.pop("DIRECTOR_ACCESS_KEY",None)
                 if "/api/events/stream" in paths:
-                    with client.stream("GET", "/api/events/stream?after_id=0") as response:
+                    with client.stream("GET", "/api/events/stream?director=1&after_id=0") as response:
                         lines: list[str] = []
                         for line in response.iter_lines():
                             lines.append(line)

@@ -1,3 +1,15 @@
+# FrameDirector v3 接口变更
+
+本节优先于下方 v2 历史记录。新版本仍为单活动、单工作进程。
+
+- 配置 DIRECTOR_ACCESS_KEY 时，GET /api/access 返回 protected、authorized。POST /api/access 接受 {"key":"…"}，签发 12 小时 HttpOnly、SameSite=Lax 的会话，公网 HTTPS 使用 Secure。服务端调用也可传 X-Director-Key。未解锁的私域调用返回 401。
+- /live、/live/kiosk、GET /api/live、GET /api/live/qr、GET /media/public/{文件摘要.扩展名} 无需登录。/api/live 的照片对象增加 thumbnail_url 和高清 image_url。私有媒体只供导播查看。GET /api/health 提供 storage、mediapipe、vlm、tokenpay_connected、processed、avg_fast_ms、avg_blink_ms。没有计时样本时平均值为 null。均值从后台开始处理时起算。
+- photo.fast_scored 推送像素、连拍分组与待复核的人脸状态。photo.blink_checked 表示人脸精检与副本生成结束，闭眼快报可先于此事件送达。随后视觉模型读取完整检测结果，模型不可用时保留本地判读。
+- GET /api/events/stream 只发 photo.state_changed 发布通知，数据限定 event_id、photo_id、to_state。导播流显式加 ?director=1。两者都支持 after_id 和 Last-Event-ID。
+- POST /api/session/initialize 省略 event_name 时可传 agenda.source_text，无明确标题时沿用现有活动。POST /api/plan/patch 的 base_agenda 为可选快照，过期返回 409。diff 增加 edits、source。仅允许 start、end、venue、flash_allowed 局部变更。
+- 照片 vlm_result 新增 reason_tags、applied_memory_rule_ids。memory_trace 表示读取，memory_rules[].trace 区分 read、applied、write。UNKNOWN 仅保留给本地未判定状态。
+- 模型恢复头对应 402、401、429 三种前端分流。GET /api/llm/pending 查找等待恢复的视觉任务。POST /api/llm/retry/{request_id} 认领一次并复用原始模型请求。费用接口 pricing_status 还可取 partial，total_cost 仅合计币种相同的已核实记录。reconciliation 保存可用的余额变动及核对结果。详见 [TokenDance 契约](../docs/TOKENDANCE_INTEGRATION.md)。
+
 # FrameDirector v2 API Contract
 
 This contract is for one local event per process. JSON requests and responses use UTF-8. Errors have the shape `{"error":{"code":"...","message":"..."}}`. Photo state is the processing lifecycle; classification is the display tier and must not be interpreted as a numeric score.

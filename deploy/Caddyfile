@@ -1,0 +1,9 @@
+{$PUBLIC_BASE_URL} {
+    encode zstd gzip
+    request_body {
+        max_size 52MB
+    }
+    reverse_proxy director:8000 {
+        flush_interval -1
+    }
+}

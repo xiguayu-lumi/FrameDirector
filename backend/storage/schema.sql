@@ -138,3 +138,18 @@ CREATE INDEX IF NOT EXISTS idx_cost_records_photo_id
     ON cost_records(photo_id);
 CREATE INDEX IF NOT EXISTS idx_cost_records_created_at
     ON cost_records(created_at);
+
+CREATE TABLE IF NOT EXISTS renditions (
+    photo_id TEXT PRIMARY KEY REFERENCES photos(id),
+    source TEXT NOT NULL, hd TEXT NOT NULL, thumb TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS rendition_hd ON renditions(hd);
+CREATE INDEX IF NOT EXISTS rendition_thumb ON renditions(thumb);
+CREATE INDEX IF NOT EXISTS published_events ON events(to_state,id);
+
+CREATE TABLE IF NOT EXISTS cost_reconciliation (
+    request_id TEXT PRIMARY KEY REFERENCES cost_records(request_id),
+    trace_id TEXT,
+    balance_delta_micro_cny INTEGER,
+    matches_receipt INTEGER
+);
